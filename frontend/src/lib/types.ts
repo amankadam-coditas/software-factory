@@ -28,5 +28,5 @@ export type Project = {
 export type ProjectsDto = { active: string | null; running: boolean; projects: Project[] };
 export type PreflightCheck = { name: string; ok: boolean; detail: string };
 export type PreflightDto = { repo: string; ok: boolean; checks: PreflightCheck[] };
-export type FsEntry = { name: string; path: string; is_git: boolean };
-export type FsListing = { path: string; parent: string | null; is_git: boolean; entries: FsEntry[] };
+export type Validation = { valid: boolean; reason: string; path: string };
+export type PickResult = { cancelled: boolean; path: string | null; validation: Validation | null };

@@ -61,7 +61,7 @@ export function App() {
           </main>
         </div>
       </div>
-      <StartRunDialog open={startOpen} onOpenChange={setStartOpen} onStarted={() => { void cr.reload(); void projects.refresh(); }} boundRepo={activeProject?.path ?? null} />
+      <StartRunDialog open={startOpen} onOpenChange={setStartOpen} onStarted={() => { void cr.reload(); void projects.refresh(); }} boundRepo={activeProject?.path ?? null} project={activeProject} />
     </TooltipProvider>
   );
 }

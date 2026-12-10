@@ -12,6 +12,11 @@ export function RunErrorBanner({ stage, error }: { stage?: string; error?: strin
         <span className="text-body font-semibold">Run failed</span>
         {stage && <Badge tone="bad" className="ml-auto">{stage === "FAILED" ? "Failed" : stage}</Badge>}
       </div>
+      {/does not appear to be a git repository|No such remote|no configured push destination/i.test(error) && (
+        <p className="text-label text-muted-foreground">
+          The repository has no usable git remote. Add one with <code className="rounded-sm bg-muted px-1 font-mono text-caption">git remote add origin &lt;url&gt;</code>, then start the run again.
+        </p>
+      )}
       <pre className="m-0 max-h-48 overflow-auto font-mono text-caption/5 break-words whitespace-pre-wrap text-foreground">{error}</pre>
     </Card>
   );

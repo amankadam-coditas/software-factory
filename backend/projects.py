@@ -83,39 +83,76 @@ class ProjectRegistry:
 
 
 # ---- folder browsing + cloning (the server is localhost-only) ------------------------------------
-import os
 import re
-import string
 import sys
 
 _URL_OK = re.compile(r"^(https?://|ssh://|git://|file://|[\w.-]+@[\w.-]+:)", re.I)
-_MAX_ENTRIES = 500
 
 
-def list_dir(path: str | None) -> dict:
-    """Sub-folders of `path` (home when empty). On Windows an empty path with ?roots lists drives."""
-    if path == "":
-        if sys.platform == "win32":
-            drives = [f"{d}:\\" for d in string.ascii_uppercase if os.path.exists(f"{d}:\\")]
-            return {"path": "", "parent": None, "is_git": False,
-                    "entries": [{"name": d, "path": d, "is_git": False} for d in drives]}
-        path = "/"
-    p = Path(path).expanduser() if path else Path.home()
-    p = p.resolve()
+def validate_repo(path: str) -> dict:
+    """Is `path` a git repository this server can use? Returns {valid, reason, path}.
+
+    Denial cases get a specific reason: missing, not a folder, no read access, not a repo, or a
+    sub-folder of a repo (with the repo root named so the user can pick that instead)."""
+    raw = path.strip().strip('"')
+    out = {"valid": False, "reason": "", "path": raw}
+    if not raw:
+        out["reason"] = "No folder selected."
+        return out
+    p = Path(raw).expanduser()
+    if not p.exists():
+        out["reason"] = f"{p} does not exist."
+        return out
     if not p.is_dir():
-        raise NotADirectoryError(str(p))
-    entries = []
+        out["reason"] = f"{p} is not a folder."
+        return out
+    out["path"] = str(p.resolve())
     try:
-        for child in sorted(p.iterdir(), key=lambda c: c.name.lower()):
-            if child.name.startswith(".") or not child.is_dir():
-                continue
-            entries.append({"name": child.name, "path": str(child), "is_git": (child / ".git").exists()})
-            if len(entries) >= _MAX_ENTRIES:
-                break
+        next(iter(p.iterdir()), None)
     except PermissionError:
-        pass
-    parent = str(p.parent) if p.parent != p else ("" if sys.platform == "win32" else None)
-    return {"path": str(p), "parent": parent, "is_git": (p / ".git").exists(), "entries": entries}
+        out["reason"] = "Access denied: this folder can't be read. Check its permissions or pick another."
+        return out
+    if (p / ".git").exists():
+        # git refuses repos owned by another user ("dubious ownership"); surface that early
+        r = subprocess.run(["git", "-C", str(p), "rev-parse", "--is-inside-work-tree"],
+                           capture_output=True, text=True, timeout=10)
+        if r.returncode != 0:
+            out["reason"] = "Git can't use this repository: " + (r.stderr.strip().splitlines() or ["unknown error"])[0]
+            return out
+        out["valid"] = True
+        return out
+    top = _git(p, "rev-parse", "--show-toplevel")
+    out["reason"] = (f"This folder is inside the repository at {Path(top)}. Select that folder instead."
+                     if top else "This folder is not a git repository (no .git folder).")
+    return out
+
+
+def pick_folder(title: str) -> str | None:
+    """Open the operating system's own folder dialog on the machine running the server (the
+    server is localhost-only) and return the chosen path, or None if the user cancelled."""
+    if sys.platform == "win32":
+        script = (
+            "Add-Type -AssemblyName System.Windows.Forms;"
+            "$f=New-Object System.Windows.Forms.Form;$f.TopMost=$true;$f.ShowInTaskbar=$false;"
+            "$f.StartPosition='CenterScreen';$f.Size=New-Object System.Drawing.Size(0,0);$f.Show();$f.Activate();"
+            "$d=New-Object System.Windows.Forms.FolderBrowserDialog;"
+            f"$d.Description='{title}';$d.ShowNewFolderButton=$true;"
+            "if($d.ShowDialog($f) -eq 'OK'){[Console]::Out.Write($d.SelectedPath)};$f.Close()")
+        cmd = ["powershell", "-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", script]
+    elif sys.platform == "darwin":
+        cmd = ["osascript", "-e", f'POSIX path of (choose folder with prompt "{title}")']
+    else:
+        cmd = ["zenity", "--file-selection", "--directory", f"--title={title}"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    except FileNotFoundError:
+        raise RuntimeError("no native folder dialog is available on this system; paste the path instead")
+    except subprocess.TimeoutExpired:
+        return None
+    out = r.stdout.strip()
+    if sys.platform == "darwin":
+        out = out.rstrip("/") or out
+    return out or None
 
 
 def repo_name_from_url(url: str) -> str:

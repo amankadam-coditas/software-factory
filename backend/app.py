@@ -18,8 +18,8 @@ from pydantic import BaseModel
 from .adapters.change_request import ChangeRequestQueue
 from .config import Settings
 from .models import Event, utcnow
-from .projects import (ProjectRegistry, describe, list_dir, project_id, repo_name_from_url,
-                       valid_clone_url)
+from .projects import (ProjectRegistry, describe, pick_folder, project_id, repo_name_from_url,
+                       valid_clone_url, validate_repo)
 from .proxy.ledger import Ledger
 from .proxy.llm_proxy import KeyRegistry, ProxyService, build_router
 from .state_store import StateStore
@@ -41,6 +41,10 @@ class ChangeRequestIn(BaseModel):
 
 class ProjectIn(BaseModel):
     path: str
+
+
+class PickIn(BaseModel):
+    kind: str = "repo"             # "repo": must be a git repo; "folder": any folder (clone target)
 
 
 class CloneIn(BaseModel):
@@ -175,20 +179,29 @@ def create_app(ctx: AppContext) -> FastAPI:
 
     @app.post("/api/projects", status_code=201)
     async def add_project(body: ProjectIn) -> Any:
-        repo = Path(body.path.strip().strip('"')).expanduser()
-        if not repo.is_dir():
-            raise HTTPException(422, f"{repo} is not a folder")
-        if not (repo / ".git").exists():
-            raise HTTPException(422, f"{repo} is not a git repository")
+        v = await asyncio.to_thread(validate_repo, body.path)
+        if not v["valid"]:
+            raise HTTPException(422, v["reason"])
+        repo = Path(v["path"])
         p = registry().add(repo)
         return {"id": p.id, "name": p.name, "path": p.path}
 
-    @app.get("/api/fs")
-    async def browse(path: str | None = None) -> Any:
+    @app.post("/api/projects/validate")
+    async def validate_project(body: ProjectIn) -> Any:
+        return await asyncio.to_thread(validate_repo, body.path)
+
+    @app.post("/api/fs/pick")
+    async def pick(body: PickIn) -> Any:
+        """Open the OS folder dialog on this machine; a chosen git folder is validated too."""
+        title = "Select a git repository folder" if body.kind == "repo" else "Select a folder"
         try:
-            return await asyncio.to_thread(list_dir, path)
-        except (NotADirectoryError, FileNotFoundError, OSError):
-            raise HTTPException(404, f"{path} is not a folder")
+            chosen = await asyncio.to_thread(pick_folder, title)
+        except RuntimeError as e:
+            raise HTTPException(501, str(e))
+        if chosen is None:
+            return {"cancelled": True, "path": None, "validation": None}
+        validation = await asyncio.to_thread(validate_repo, chosen) if body.kind == "repo" else None
+        return {"cancelled": False, "path": chosen, "validation": validation}
 
     @app.post("/api/projects/clone", status_code=201)
     async def clone_project(body: CloneIn) -> Any:

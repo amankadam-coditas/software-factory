@@ -1,11 +1,12 @@
 import { useState } from "react";
 import { Menu } from "@base-ui/react/menu";
-import { Check, ChevronsUpDown, FolderGit2, FolderOpen, Loader2, Plus, TriangleAlert, X } from "lucide-react";
+import { Check, CheckCircle2, ChevronsUpDown, FolderGit2, FolderOpen, Loader2, Plus, ShieldAlert, TriangleAlert, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Input, Label } from "@/components/ui/input";
 import { Segmented } from "@/components/ui/tabs";
-import { FolderBrowser } from "./FolderBrowser";
+import { pickFolder, validateProject } from "@/lib/api";
+import type { Validation } from "@/lib/types";
 import { Tip } from "@/components/ui/tooltip";
 import type { ProjectsApi } from "@/lib/useProjects";
 
@@ -65,41 +66,72 @@ export function ProjectSwitcher({ projects }: { projects: ProjectsApi }) {
 function AddProjectDialog({ open, onOpenChange, projects, locked }: { open: boolean; onOpenChange: (o: boolean) => void; projects: ProjectsApi; locked: boolean }) {
   const [mode, setMode] = useState<"local" | "remote">("local");
   const [path, setPath] = useState("");
-  const [browsedGit, setBrowsedGit] = useState(false);
+  const [check, setCheck] = useState<Validation | null>(null);   // result for `path`; null = not checked yet
+  const [picking, setPicking] = useState(false);
+  const [note, setNote] = useState("");
   const [url, setUrl] = useState("");
   const [parent, setParent] = useState("");
-  const [parentBrowse, setParentBrowse] = useState(false);
   const [busy, setBusy] = useState(false);
-  const verb = locked ? "Add" : "Add and switch";
 
-  const done = (ok: boolean) => { if (ok) { onOpenChange(false); setPath(""); setUrl(""); } };
+  const reset = () => { setPath(""); setUrl(""); setCheck(null); setNote(""); };
+  const verdict = async (p: string) => { try { setCheck(await validateProject(p)); } catch (e) { setCheck({ valid: false, reason: (e as Error).message, path: p }); } };
+
+  // Opens the OS folder dialog; once a folder is chosen it is checked and the result shown.
+  const choose = async (kind: "repo" | "folder") => {
+    setPicking(true); setNote(""); projects.clearError();
+    try {
+      const r = await pickFolder(kind);
+      if (r.cancelled || !r.path) { setNote("No folder selected."); }
+      else if (kind === "repo") { setPath(r.path); setCheck(r.validation); }
+      else setParent(r.path);
+    } catch (e) { setNote((e as Error).message); }
+    setPicking(false);
+  };
+
   const submit = async () => {
     setBusy(true);
-    done(mode === "local" ? await projects.add(path.trim(), !locked) : await projects.clone(url.trim(), parent.trim(), !locked));
+    let ok = false;
+    if (mode === "local") {
+      const v = check ?? (await validateProject(path.trim()));
+      setCheck(v);
+      ok = v.valid && (await projects.add(v.path, !locked));
+    } else ok = await projects.clone(url.trim(), parent.trim(), !locked);
     setBusy(false);
+    if (ok) { onOpenChange(false); reset(); }
   };
-  const ready = mode === "local" ? !!path.trim() : !!url.trim();
+  const ready = mode === "local" ? !!path.trim() && check?.valid !== false : !!url.trim();
 
   return (
-    <Dialog open={open} onOpenChange={(o) => { if (o) projects.clearError(); onOpenChange(o); }} title="Add project"
+    <Dialog open={open} onOpenChange={(o) => { if (o) { projects.clearError(); setNote(""); } onOpenChange(o); }} title="Add project"
       description="Pick a local git repo, or clone one from a link. Run state is kept in the repo's .factory folder."
-      className="sm:max-w-xl"
+      className="sm:max-w-lg"
       footer={<>
         <Button variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
-        <Button disabled={busy || !ready} onClick={submit}>{busy && <Loader2 className="animate-spin" />}{mode === "remote" ? (locked ? "Clone" : "Clone and switch") : verb}</Button>
+        <Button disabled={busy || picking || !ready} onClick={submit}>{busy && <Loader2 className="animate-spin" />}{mode === "remote" ? (locked ? "Clone" : "Clone and switch") : locked ? "Add" : "Add and switch"}</Button>
       </>}>
       <div className="flex flex-col gap-4">
-        <Segmented value={mode} onValueChange={(v) => { projects.clearError(); setMode(v); }}
+        <Segmented value={mode} onValueChange={(v) => { projects.clearError(); setNote(""); setMode(v); }}
           items={[{ value: "local", label: "Local folder" }, { value: "remote", label: "Git link" }]} />
         {mode === "local" ? (
           <div className="flex flex-col gap-2">
             <Label htmlFor="p-path">Repository folder</Label>
-            <Input id="p-path" value={path} onChange={(e) => { setPath(e.target.value); setBrowsedGit(false); }} placeholder="Browse below or paste a path"
-              aria-invalid={!!projects.error || undefined} onKeyDown={(e) => { if (e.key === "Enter" && path.trim()) void submit(); }} />
-            <FolderBrowser onNavigate={(l) => { setPath(l.path); setBrowsedGit(l.is_git); }} onPick={(p) => setPath(p)} />
-            <p className="text-caption text-muted-foreground">
-              {browsedGit ? "This folder is a git repository." : "Open a folder marked Git repo, or paste a path."}
-            </p>
+            <div className="flex gap-2">
+              <Input id="p-path" value={path} onChange={(e) => { setPath(e.target.value); setCheck(null); setNote(""); }}
+                onBlur={() => { if (path.trim() && !check) void verdict(path.trim()); }}
+                placeholder="Choose a folder, or paste a path" aria-invalid={check?.valid === false || undefined}
+                onKeyDown={(e) => { if (e.key === "Enter" && path.trim()) void submit(); }} />
+              <Button variant="outline" disabled={picking} onClick={() => void choose("repo")}>
+                {picking ? <Loader2 className="animate-spin" /> : <FolderOpen />}{picking ? "Waiting…" : "Choose…"}
+              </Button>
+            </div>
+            {picking && <p className="text-caption text-muted-foreground" role="status">The folder dialog is open on this computer. It may be behind this window.</p>}
+            {check?.valid && <p className="flex items-center gap-1.5 text-label text-success" role="status"><CheckCircle2 className="size-4" />Git repository. Ready to add.</p>}
+            {check && !check.valid && (
+              <p className="flex items-start gap-1.5 rounded-lg bg-destructive/8 px-2.5 py-2 text-label text-destructive" role="alert">
+                <ShieldAlert className="mt-0.5 size-4 shrink-0" /><span>{check.reason} Choose a different folder.</span>
+              </p>
+            )}
+            {note && !picking && <p className="text-caption text-muted-foreground" role="status">{note}</p>}
           </div>
         ) : (
           <div className="flex flex-col gap-4">
@@ -113,9 +145,11 @@ function AddProjectDialog({ open, onOpenChange, projects, locked }: { open: bool
               <Label htmlFor="p-parent">Clone into</Label>
               <div className="flex gap-2">
                 <Input id="p-parent" value={parent} onChange={(e) => setParent(e.target.value)} placeholder="Default: ~/forgeline-projects" />
-                <Button variant="outline" onClick={() => setParentBrowse((b) => !b)}><FolderOpen />Browse</Button>
+                <Button variant="outline" disabled={picking} onClick={() => void choose("folder")}>
+                  {picking ? <Loader2 className="animate-spin" /> : <FolderOpen />}Choose…
+                </Button>
               </div>
-              {parentBrowse && <FolderBrowser onNavigate={(l) => setParent(l.path)} onPick={(p) => setParent(p)} />}
+              {note && !picking && <p className="text-caption text-muted-foreground" role="status">{note}</p>}
             </div>
           </div>
         )}

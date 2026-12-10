@@ -306,19 +306,53 @@ async def test_preflight_endpoint_reports_each_check(tmp_path, monkeypatch):
     assert seen["repo"] == work.resolve()
 
 
-async def test_browse_lists_subfolders_and_flags_git_repos(tmp_path):
+async def test_validate_explains_why_a_folder_is_refused(tmp_path):
     work, _ = make_fixture_repo(tmp_path / "x", "py_app")
     (tmp_path / "plain").mkdir()
-    (tmp_path / ".hidden").mkdir()
+    sub = work / "src"
+    sub.mkdir(exist_ok=True)
+    (tmp_path / "file.txt").write_text("x")
+    ctx = build_context(make_settings(), tmp_path / "scratch" / ".factory")
+
+    async def check(path):
+        return (await c.post("/api/projects/validate", json={"path": str(path)})).json()
+
+    async with client_for(ctx) as c:
+        ok = await check(work)
+        assert ok["valid"] is True and ok["path"] == str(work.resolve())
+        assert "does not exist" in (await check(tmp_path / "nope"))["reason"]
+        assert "not a folder" in (await check(tmp_path / "file.txt"))["reason"]
+        assert "not a git repository" in (await check(tmp_path / "plain"))["reason"]
+        inside = await check(sub)
+        assert not inside["valid"] and "inside the repository" in inside["reason"]
+        assert (await c.post("/api/projects", json={"path": str(tmp_path / "plain")})).status_code == 422
+
+
+async def test_native_folder_dialog_result_is_validated(tmp_path, monkeypatch):
+    work, _ = make_fixture_repo(tmp_path / "x", "py_app")
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    ctx = build_context(make_settings(), tmp_path / "scratch" / ".factory")
+    answers = iter([str(work), str(plain), None])
+    monkeypatch.setattr("backend.app.pick_folder", lambda title: next(answers))
+    async with client_for(ctx) as c:
+        good = (await c.post("/api/fs/pick", json={"kind": "repo"})).json()
+        assert good["validation"]["valid"] is True
+        denied = (await c.post("/api/fs/pick", json={"kind": "repo"})).json()
+        assert denied["path"] == str(plain) and denied["validation"]["valid"] is False
+        cancelled = (await c.post("/api/fs/pick", json={"kind": "repo"})).json()
+        assert cancelled["cancelled"] is True and cancelled["validation"] is None
+
+
+async def test_native_folder_dialog_unavailable_is_a_clear_error(tmp_path, monkeypatch):
+    def boom(title):
+        raise RuntimeError("no native folder dialog is available on this system; paste the path instead")
+
+    monkeypatch.setattr("backend.app.pick_folder", boom)
     ctx = build_context(make_settings(), tmp_path / "scratch" / ".factory")
     async with client_for(ctx) as c:
-        r = (await c.get("/api/fs", params={"path": str(tmp_path)})).json()
-        assert {e["name"]: e["is_git"] for e in r["entries"] if e["name"] != "scratch"} == {"x": False, "plain": False}
-        inner = (await c.get("/api/fs", params={"path": str(work.parent)})).json()
-        assert {e["name"]: e["is_git"] for e in inner["entries"]}[work.name] is True
-        assert inner["parent"] == str(work.parent.parent.resolve())
-        assert (await c.get("/api/fs", params={"path": str(tmp_path / "missing")})).status_code == 404
-        assert (await c.get("/api/fs")).status_code == 200          # defaults to the home folder
+        r = await c.post("/api/fs/pick", json={"kind": "repo"})
+    assert r.status_code == 501 and "paste the path" in r.json()["detail"]
 
 
 async def test_clone_a_remote_url_into_a_project(tmp_path):

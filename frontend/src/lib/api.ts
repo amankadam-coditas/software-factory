@@ -27,8 +27,11 @@ export const removeProject = (id: string) => api(`/api/projects/${id}`, { method
 export const selectProject = (id: string) => post(`/api/projects/${id}/select`, {});
 export const runPreflight = async (projectId?: string): Promise<PreflightDto> =>
   (await post("/api/preflight", { project_id: projectId ?? null })).json();
-import type { FsListing } from "./types";
-export const browseFolder = async (path?: string): Promise<FsListing> =>
-  (await api("/api/fs" + (path != null ? "?path=" + encodeURIComponent(path) : ""))).json();
+import type { PickResult, Validation } from "./types";
+/** Opens the operating system's own folder dialog (on the machine running the server). */
+export const pickFolder = async (kind: "repo" | "folder"): Promise<PickResult> =>
+  (await post("/api/fs/pick", { kind })).json();
+export const validateProject = async (path: string): Promise<Validation> =>
+  (await post("/api/projects/validate", { path })).json();
 export const cloneProject = async (url: string, parent?: string): Promise<{ id: string; path: string; cloned: boolean }> =>
   (await post("/api/projects/clone", { url, parent: parent || null })).json();
