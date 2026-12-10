@@ -1,8 +1,11 @@
 """ForgeLine CLI entrypoint.
 
   serve                                     start the server only (UI, proxy, API)
-  run --repo PATH --feature FILE [--dark]   start the server and a new run
+  run --repo PATH --feature FILE [--dark] [--no-listen]
+                                            start the server and a new run; it then
+                                            listens for change requests until the freeze
   resume --repo PATH                        continue from .factory/state.json
+  cr --repo PATH (--text TEXT | --file FILE) drop a change request into the inbox
   probe                                     probe configured models
 """
 from __future__ import annotations
@@ -79,7 +82,7 @@ def _cmd_run(args, resume: bool = False) -> int:
     ctx = build_context(settings, repo / ".factory", repo=repo)
 
     async def orchestrate() -> int:
-        orch = build_orchestrator(ctx)
+        orch = build_orchestrator(ctx, listen=not getattr(args, "no_listen", False))
         if resume:
             await orch.resume()
         else:
@@ -89,7 +92,27 @@ def _cmd_run(args, resume: bool = False) -> int:
         return 0 if st and st.stage in ("LISTEN", "DONE") else 1
 
     print(f"ForgeLine control room: http://127.0.0.1:{settings.PROXY_PORT}")
-    return asyncio.run(_serve(ctx, orchestrate))
+    try:
+        return asyncio.run(_serve(ctx, orchestrate))
+    except KeyboardInterrupt:
+        print("stopped; continue with `run_factory.py resume`", file=sys.stderr)
+        return 130
+
+
+def _cmd_cr(args) -> int:
+    from backend.adapters.change_request import drop_in_inbox
+
+    repo = Path(args.repo).resolve()
+    if not (repo / ".git").exists():
+        print(f"{repo} is not a git repository", file=sys.stderr)
+        return 2
+    text = args.text if args.text is not None else Path(args.file).read_text(encoding="utf-8")
+    if not text.strip():
+        print("the change request is empty", file=sys.stderr)
+        return 2
+    path = drop_in_inbox(repo / ".factory", text)
+    print(f"change request queued: {path}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -100,8 +123,16 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--repo", required=True)
     r.add_argument("--feature", required=True)
     r.add_argument("--dark", action="store_true")
+    r.add_argument("--no-listen", action="store_true",
+                   help="exit once the build is idle instead of waiting for change requests")
     rs = sub.add_parser("resume")
     rs.add_argument("--repo", required=True)
+    rs.add_argument("--no-listen", action="store_true")
+    c = sub.add_parser("cr")
+    c.add_argument("--repo", required=True)
+    src = c.add_mutually_exclusive_group(required=True)
+    src.add_argument("--text")
+    src.add_argument("--file")
     sub.add_parser("probe")
     args = p.parse_args(argv)
     if args.cmd == "probe":
@@ -112,6 +143,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_run(args)
     if args.cmd == "resume":
         return _cmd_run(args, resume=True)
+    if args.cmd == "cr":
+        return _cmd_cr(args)
     return 2
 
 

@@ -96,6 +96,15 @@ class GitManager:
             proc.kill()
             await proc.wait()
             raise GitError(f"git {' '.join(args)} timed out")
+        except asyncio.CancelledError:
+            # A cancelled run (lockdown, CR interruption, crash) must not leave git running
+            # and holding .git/index.lock.
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            raise
         so = out.decode("utf-8", "replace")
         se = err.decode("utf-8", "replace")
         if check and proc.returncode != 0:
@@ -257,6 +266,17 @@ class GitManager:
         await self._git("reset", "--hard", sha)
         await self._git("clean", "-fd", "-e", ".factory/")
         self._event("reset", sha=sha)
+
+    def clear_stale_lock(self) -> None:
+        """Remove .git/index.lock left by a git process killed mid-operation."""
+        lock = self.repo / ".git" / "index.lock"
+        try:
+            lock.unlink()
+            self._event("git_lock_cleared")
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
 
     # ---- test-file registries -----------------------------------------------
     def is_original_test(self, path: str) -> bool:

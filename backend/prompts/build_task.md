@@ -10,7 +10,14 @@ You are the coding agent of an autonomous software factory, working in this repo
 {{ task_json }}
 ```
 
-## Acceptance criteria this task serves
+{% if change_request %}## Change request {{ cr_id }} (this task implements it)
+
+{{ change_request }}
+
+Where the change request contradicts earlier behaviour, the change request wins; update
+the factory tests that encode the old behaviour, never the original repository tests.
+
+{% endif %}## Acceptance criteria this task serves
 
 {% for ac in criteria %}- **{{ ac.id }}** Given {{ ac.given }}, when {{ ac.when }}, then {{ ac.then }}
 {% else %}- (see the task description)

@@ -292,6 +292,8 @@ async def test_failing_task_rolled_back_and_skipped_independent_ships(harness):
                   build_step("multiply", wrong="multiply"),      # T-01 build
                   build_step("multiply", wrong="multiply"),      # fix 1
                   build_step("multiply", wrong="multiply"),      # fix 2
+                  {"text": "I cannot plan this."},               # replan
+                  {"text": "Still no plan."},                    # replan repair
                   build_step("divide")])                         # T-02
     orch = h.orchestrator()
     await orch.run(FEATURE)
@@ -305,7 +307,8 @@ async def test_failing_task_rolled_back_and_skipped_independent_ships(harness):
     ops = (h.work / "calc" / "ops.py").read_text(encoding="utf-8")
     assert "def divide" in ops and "def multiply" not in ops
     assert not (h.work / "tests" / "test_multiply.py").exists()
-    fixes = [c for c in h.calls() if "--session" in c["argv"]]
+    fixes = [c for c in h.calls() if "--session" in c["argv"]
+             and c["argv"][c["argv"].index("--agent") + 1] == "build"]
     assert len(fixes) == 2                                        # fixes reuse the session
     assert "previous attempt failed" in prompt_of(fixes[0])
     assert "test_multiply" in prompt_of(fixes[0])

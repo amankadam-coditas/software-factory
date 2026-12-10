@@ -80,6 +80,13 @@ class PlanOutput(BaseModel):
     escalations: list[str] = []
 
 
+class DeltaPlanOutput(PlanOutput):
+    """What the plan agent returns for a change request or a task replan: the full
+    updated spec, only the *new* tasks, and what the change makes obsolete."""
+    cancel_task_ids: list[str] = []
+    factory_tests_to_update: list[str] = []
+
+
 class Spec(BaseModel):
     feature_summary: str
     scope_in: list[str] = []
@@ -156,6 +163,13 @@ class ChangeRequest(BaseModel):
     received_at: datetime = Field(default_factory=utcnow)
     absorbed: bool = False
     absorbed_at: datetime | None = None
+    # Lifecycle beyond the spec's minimum: planned once delta planning scheduled its
+    # tasks, absorbed once those tasks are final with at least one shipped.
+    planned: bool = False
+    task_ids: list[str] = []
+    cancelled_task_ids: list[str] = []
+    failed: bool = False
+    error: str | None = None
 
 
 class Escalation(BaseModel):

@@ -107,10 +107,12 @@ def render_prompt(task: Task, state: RunState, *, settings: Settings,
                  if not task.standards_rules or r.id in task.standards_rules]
     done = [f"{t.id} {t.title} ({', '.join(t.target_files)})" for t in state.tasks
             if t.status == "DONE"]
+    cr = next((c for c in state.change_requests if c.id == task.origin), None)
     ctx = dict(goal=goal,
                task_json=json.dumps({k: getattr(task, k) for k in TASK_FIELDS}, indent=2),
                criteria=criteria, contracts=contracts, tokens=task.contract_tokens, rules=rules,
                done=done, factory_tests=sorted(factory_tests or []),
+               change_request=(cr.text.strip() if cr else ""), cr_id=(cr.id if cr else ""),
                tolerance=settings.DIFF_TOLERANCE_FILES,
                test_hint=test_hint or f"tests: {', '.join(task.test_targets)}")
     if fix_context is None:

@@ -11,6 +11,9 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 
+from pydantic import BaseModel
+
+from .adapters.change_request import ChangeRequestQueue
 from .config import Settings
 from .proxy.ledger import Ledger
 from .proxy.llm_proxy import KeyRegistry, ProxyService, build_router
@@ -19,7 +22,12 @@ from .state_store import StateStore
 ROOT = Path(__file__).resolve().parent.parent
 ARTIFACTS = {"INCEPTION_SPEC.md", "ASSUMPTIONS.md", "TASKS.json", "REPO_MAP.md",
              "CONTRACT_TOKENS.json", "QA_REPORT.json", "COMPLIANCE_REPORT.json",
-             "baseline.json", "state.json"}
+             "baseline.json", "state.json", "change_requests.json"}
+
+
+class ChangeRequestIn(BaseModel):
+    text: str
+    operator_relayed: bool = True
 
 
 @dataclass
@@ -39,8 +47,9 @@ def build_context(settings: Settings, factory_dir: Path, repo: Path | None = Non
     store = StateStore(factory_dir)
     ledger = Ledger(factory_dir / "ledger.jsonl")
     proxy = ProxyService(settings, ledger, KeyRegistry(), emit=store.emit_nowait)
+    crs = ChangeRequestQueue(factory_dir, emit=store.emit_nowait, poll_url=settings.CR_POLL_URL)
     return AppContext(settings=settings, factory_dir=factory_dir, store=store, ledger=ledger,
-                      proxy=proxy, repo=repo)
+                      proxy=proxy, repo=repo, extras={"crs": crs})
 
 
 def create_app(ctx: AppContext) -> FastAPI:
@@ -99,6 +108,14 @@ def create_app(ctx: AppContext) -> FastAPI:
         if git is None or st is None or not st.base_commit_sha:
             return PlainTextResponse("")
         return PlainTextResponse(await git.diff(st.base_commit_sha))
+
+    @app.post("/api/change-request")
+    async def change_request(body: ChangeRequestIn) -> Any:
+        crs: ChangeRequestQueue = ctx.extras["crs"]
+        if not body.text.strip():
+            raise HTTPException(422, "empty change request")
+        cr = await crs.submit(body.text, "http", operator_relayed=body.operator_relayed)
+        return json.loads(cr.model_dump_json())
 
     @app.get("/")
     async def index() -> Any:
