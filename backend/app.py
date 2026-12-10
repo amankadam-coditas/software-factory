@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,6 +29,36 @@ ROOT = Path(__file__).resolve().parent.parent
 ARTIFACTS = {"INCEPTION_SPEC.md", "ASSUMPTIONS.md", "TASKS.json", "REPO_MAP.md",
              "CONTRACT_TOKENS.json", "QA_REPORT.json", "COMPLIANCE_REPORT.json",
              "baseline.json", "state.json", "change_requests.json"}
+
+
+_SHA = re.compile(r"[0-9a-f]{7,40}")
+TASK_EVENTS_MAX = 500
+
+
+def _task_events(path: Path, task_id: str) -> list[dict[str, Any]]:
+    """The last TASK_EVENTS_MAX events that name `task_id`, oldest first."""
+    if not path.exists():
+        return []
+    out: list[dict[str, Any]] = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            if f'"{task_id}"' not in line:      # cheap prefilter before parsing
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(ev.get("data"), dict) and ev["data"].get("task") == task_id:
+                out.append(ev)
+    return out[-TASK_EVENTS_MAX:]
+
+
+async def _git_out(repo: Path, *args: str) -> tuple[int, str]:
+    proc = await asyncio.create_subprocess_exec(
+        "git", "-C", str(repo), *args,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    out, _ = await proc.communicate()
+    return proc.returncode or 0, out.decode("utf-8", errors="replace")
 
 
 class AnswerIn(BaseModel):
@@ -332,6 +363,33 @@ def create_app(ctx: AppContext) -> FastAPI:
         if git is None or st is None or not st.base_commit_sha:
             return PlainTextResponse("")
         return PlainTextResponse(await git.diff(st.base_commit_sha))
+
+    @app.get("/api/tasks/{task_id}")
+    async def task_detail(task_id: str) -> Any:
+        """One task with its LLM usage, its own events (from events.jsonl, not just the replay
+        window) and its changes: the commit's patch once committed, else the work in progress."""
+        st = ctx.store.load()
+        task = st.task(task_id) if st else None
+        if task is None:
+            raise HTTPException(404, "unknown task")
+        usage = ctx.ledger.task_usage(task_id)
+        events = await asyncio.to_thread(_task_events, ctx.store.events_path, task_id)
+        diff, diff_kind = "", None
+        repo = ctx.repo
+        if task.commit_sha and repo is not None and _SHA.fullmatch(task.commit_sha):
+            code, out = await _git_out(repo, "show", "--no-color", "--format=", task.commit_sha)
+            if code == 0:
+                diff, diff_kind = out, "commit"
+        elif task.base_sha and st.current_task_id == task_id and _SHA.fullmatch(task.base_sha):
+            git = ctx.extras.get("git")
+            if git is not None:
+                diff = await git.diff(task.base_sha)
+            elif repo is not None:
+                diff = (await _git_out(repo, "diff", "--no-color", task.base_sha))[1]
+            diff_kind = "working"
+        return {"task": json.loads(task.model_dump_json()),
+                "usage": {**json.loads(usage.model_dump_json()), "total_tokens": usage.total_tokens},
+                "events": events, "diff": diff, "diff_kind": diff_kind}
 
     @app.post("/api/change-request")
     async def change_request(body: ChangeRequestIn) -> Any:

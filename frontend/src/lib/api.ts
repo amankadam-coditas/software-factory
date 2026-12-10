@@ -1,5 +1,5 @@
 // The only routes the server offers: /api/state, /api/events, /api/run, /api/change-request,
-// /api/escalations/:id/answer, /api/artifacts/:name, /api/diff.
+// /api/escalations/:id/answer, /api/artifacts/:name, /api/diff, /api/tasks/:id.
 export async function api(path: string, opts?: RequestInit): Promise<Response> {
   const r = await fetch(path, opts);
   if (!r.ok) {
@@ -35,3 +35,7 @@ export const validateProject = async (path: string): Promise<Validation> =>
   (await post("/api/projects/validate", { path })).json();
 export const cloneProject = async (url: string, parent?: string): Promise<{ id: string; path: string; cloned: boolean }> =>
   (await post("/api/projects/clone", { url, parent: parent || null })).json();
+import type { TaskDetailDto } from "./types";
+/** One task with usage, its full event history and its diff. 404 on servers older than this route. */
+export const fetchTask = async (id: string): Promise<TaskDetailDto> =>
+  (await api(`/api/tasks/${encodeURIComponent(id)}`)).json();

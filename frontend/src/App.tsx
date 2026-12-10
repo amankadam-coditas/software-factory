@@ -15,6 +15,7 @@ import { ChangeRequestsCard } from "@/panels/ChangeRequestsCard";
 import { ArtifactsCard } from "@/panels/ArtifactsCard";
 import { LiveLog } from "@/panels/LiveLog";
 import { StartRunDialog } from "@/panels/StartRunDialog";
+import { TaskDrawer } from "@/panels/TaskDrawer";
 import { Segmented } from "@/components/ui/tabs";
 
 
@@ -26,12 +27,13 @@ export function App() {
   const toggleTheme = theme.toggle;
   const [view, setView] = useState<View>("overview");
   const [startOpen, setStartOpen] = useState(false);
+  const [openTask, setOpenTask] = useState<string | null>(null);
   const st = cr.state;
   const stage = st?.stage || "IDLE";
   const canStart = !!st && !st.running && ["IDLE", "DONE", "FAILED"].includes(stage);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || startOpen) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || startOpen || openTask) return;
       const t = e.target as HTMLElement | null;
       if (t?.closest("input, textarea, select, [contenteditable=true], [role=dialog], [role=menu]")) return;
       if (e.key.toLowerCase() === "t") toggleTheme();
@@ -39,8 +41,8 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [startOpen, canStart, toggleTheme]);
-  const counts = { tasks: st?.tasks?.length ?? 0, changes: st?.change_requests?.length ?? 0, log: cr.log.length };
+  }, [startOpen, openTask, canStart, toggleTheme]);
+  const counts = { tasks: st?.tasks?.length ?? 0, changes: st?.change_requests?.length ?? 0, log: cr.events.length };
 
   return (
     <TooltipProvider>
@@ -61,18 +63,19 @@ export function App() {
                 <div key={view} className="animate-enter-fade mx-auto flex w-full max-w-6xl flex-col gap-4 p-4 md:p-6">
                   <RunErrorBanner stage={stage} error={st?.running ? null : st?.error} />
                   <EscalationBanner esc={cr.esc} onAnswer={cr.answer} />
-                  {view === "overview" && <Overview cr={cr} onView={setView} />}
-                  {view === "tasks" && <TasksCard tasks={st?.tasks} loaded={cr.loaded} />}
+                  {view === "overview" && <Overview cr={cr} onView={setView} onOpenTask={setOpenTask} />}
+                  {view === "tasks" && <TasksCard tasks={st?.tasks} loaded={cr.loaded} onOpen={setOpenTask} />}
                   {view === "changes" && <ChangeRequestsCard crs={st?.change_requests ?? []} />}
                   {view === "artifacts" && <ArtifactsCard />}
                   {view === "preflight" && <PreflightCard project={activeProject} />}
-                  {view === "log" && <LiveLog log={cr.log} />}
+                  {view === "log" && <LiveLog events={cr.events} tasks={st?.tasks} onOpenTask={setOpenTask} />}
                 </div>
               </div>
             </section>
           </main>
         </div>
       </div>
+      <TaskDrawer taskId={openTask} onClose={() => setOpenTask(null)} onOpenTask={setOpenTask} cr={cr} />
       <StartRunDialog open={startOpen} onOpenChange={setStartOpen} onStarted={() => { void cr.reload(); void projects.refresh(); }} boundRepo={activeProject?.path ?? null} project={activeProject} />
     </TooltipProvider>
   );

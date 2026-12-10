@@ -6,6 +6,7 @@ import { cn } from "@/lib/cn";
 import { phaseTone, sentence, stageTone } from "@/lib/format";
 import type { useControlRoom } from "@/lib/useControlRoom";
 import { TasksCard } from "./TasksCard";
+import { RunProgress } from "./RunProgress";
 import type { View } from "./Sidebar";
 
 function Kpi({ label, children, loaded, tone }: { label: string; children: React.ReactNode; loaded: boolean; tone?: "bad" }) {
@@ -27,7 +28,7 @@ function Stat({ label, value, tone }: { label: string; value: React.ReactNode; t
   );
 }
 
-export function Overview({ cr, onView }: { cr: ReturnType<typeof useControlRoom>; onView: (v: View) => void }) {
+export function Overview({ cr, onView, onOpenTask }: { cr: ReturnType<typeof useControlRoom>; onView: (v: View) => void; onOpenTask: (id: string) => void }) {
   const st = cr.state, l = st?.ledger ?? {}, b = st?.budget ?? {}, loaded = cr.loaded;
   const stage = st?.stage || "IDLE", phase = st?.deadline?.phase || "NORMAL";
   const max = b.max_usd || 0, cost = l.cost_usd || 0;
@@ -36,6 +37,7 @@ export function Overview({ cr, onView }: { cr: ReturnType<typeof useControlRoom>
   const reg = st?.tests_regressions || 0;
   return (
     <>
+      <RunProgress cr={cr} onOpenTask={onOpenTask} onOpenLog={() => onView("log")} />
       <Card className="grid grid-cols-2 gap-px bg-border lg:grid-cols-5 [&>*:last-child]:col-span-2 lg:[&>*:last-child]:col-span-1">
         <Kpi label="Stage" loaded={loaded}><Badge tone={stageTone(stage)} dot className="h-6 px-2.5 text-label">{sentence(stage)}</Badge></Kpi>
         <Kpi label="Deadline phase" loaded={loaded}><Badge tone={phaseTone(phase)} dot className="h-6 px-2.5 text-label">{sentence(phase)}</Badge></Kpi>
@@ -44,7 +46,7 @@ export function Overview({ cr, onView }: { cr: ReturnType<typeof useControlRoom>
         <Kpi label="Regressions" loaded={loaded} tone={reg > 0 ? "bad" : undefined}>{reg}</Kpi>
       </Card>
 
-      <TasksCard tasks={st?.tasks} loaded={loaded} limit={8} />
+      <TasksCard tasks={st?.tasks} loaded={loaded} limit={8} onOpen={onOpenTask} />
       {(st?.tasks?.length ?? 0) > 8 && <div className="-mt-2 flex justify-end"><Button variant="ghost" size="sm" onClick={() => onView("tasks")}>View all tasks</Button></div>}
 
       <div className="grid gap-4 lg:grid-cols-2">

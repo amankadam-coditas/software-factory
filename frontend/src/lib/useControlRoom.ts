@@ -1,36 +1,32 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, answerEscalation as postAnswer } from "./api";
-import type { Escalation, LogEntry, RunStateDto } from "./types";
-
-const STATE_EVENTS = new Set(["stage_changed", "phase_changed", "task_status", "commit", "push", "run_started", "run_resumed",
-  "run_finished", "run_frozen", "cr_received", "cr_planning", "cr_absorbed", "test_run", "rollback", "error", "human_input",
-  "lockdown_started", "budget_exhausted", "failover", "qa_report", "gate_report", "telemetry_sent"]);
-const EVENT_TYPES = [...new Set(["llm_call", "agent_event", "escalation_requested", "escalation_resolved", ...STATE_EVENTS])];
+import { CHATTY, EVENT_TYPES, eventKey, toFactoryEvent, type FactoryEvent, type RawEvent } from "./events";
+import type { Escalation, RunStateDto } from "./types";
 
 export type ActiveEscalation = { id: string; question: string; proposed: string; deadline: number };
 export type Conn = "live" | "reconnecting" | "offline";
 export type Tel = { at: number | null; status: number | null | undefined } | null;
 
-let logSeq = 0;
-function toLog(type: string, ts: string, d: Record<string, any>): LogEntry {
-  if (type === "llm_call")
-    return { id: ++logSeq, ts, kind: "llm", text: `${d.model} task=${d.task} ${d.stage} ${d.prompt_tokens}+${d.completion_tokens}tok $${d.cost_usd} ${d.latency_ms}ms HTTP ${d.status}` };
-  if (type === "error") return { id: ++logSeq, ts, kind: "error", text: `ERROR ${d.message}` };
-  const rest = { ...d }; delete rest.task; delete rest.stage;
-  return { id: ++logSeq, ts, kind: "agent", text: `task=${d.task} ${d.stage || ""} ${JSON.stringify(rest).slice(0, 300)}` };
-}
+/** Events kept in the browser. The server replays its last 200 on connect. */
+export const EVENT_BUFFER = 1000;
+
+/** Not worth a line: step_start carries no information, telemetry has its own header slot. */
+const skip = (e: RawEvent) => e.type === "telemetry_sent" || (e.type === "agent_event" && e.data?.type === "step_start");
 
 export function useControlRoom(epoch = 0) {
   const [state, setState] = useState<RunStateDto | null>(null);
   const [stateAt, setStateAt] = useState(0);
   const [loaded, setLoaded] = useState(false);
   const [conn, setConn] = useState<Conn>("offline");
-  const [log, setLog] = useState<LogEntry[]>([]);
+  const [events, setEvents] = useState<FactoryEvent[]>([]);
   const [esc, setEsc] = useState<ActiveEscalation | null>(null);
   const [tel, setTel] = useState<Tel>(null);
   const escRef = useRef<ActiveEscalation | null>(null);
   escRef.current = esc;
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seen = useRef(new Set<string>());
+  const pending = useRef<FactoryEvent[]>([]);
+  const flushTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const showEscalation = useCallback((e: Escalation, fallbackTimeout?: number) => {
     const raised = e.raised_at ? Date.parse(e.raised_at) : Date.now();
@@ -50,31 +46,52 @@ export function useControlRoom(epoch = 0) {
   }, [showEscalation]);
 
   useEffect(() => {
-    setState(null); setLoaded(false); setLog([]); setEsc(null); setTel(null);
+    setState(null); setLoaded(false); setEvents([]); setEsc(null); setTel(null);
+    seen.current = new Set(); pending.current = [];
     void load();
     const poll = setInterval(load, 10000);
     const es = new EventSource("/api/events");
     es.onopen = () => setConn("live");
     es.onerror = () => setConn("reconnecting");
     const schedule = () => { if (!timer.current) timer.current = setTimeout(() => { timer.current = null; void load(); }, 400); };
-    for (const type of EVENT_TYPES) {
-      es.addEventListener(type, (m) => {
-        const ev = JSON.parse((m as MessageEvent).data);
-        if (type === "llm_call" || type === "agent_event" || type === "error")
-          setLog((l) => [...l, toLog(type, ev.ts, ev.data || {})].slice(-100));
-        if (type === "escalation_requested") showEscalation({ raised_at: ev.ts, ...ev.data });
-        if (type === "escalation_resolved" || (type === "human_input" && ev.data.kind === "escalation_answer"))
-          setEsc((cur) => (!ev.data.id || cur?.id === ev.data.id ? null : cur));
-        if (type === "telemetry_sent") setTel((t) => ({ at: ev.data.ok ? Date.parse(ev.ts) : t?.at ?? null, status: ev.data.status }));
-        else if (STATE_EVENTS.has(type) || type.startsWith("escalation")) schedule();
-      });
-    }
-    return () => { clearInterval(poll); es.close(); if (timer.current) clearTimeout(timer.current); };
+    // The replay arrives as a burst of events; batch them into one render.
+    const flush = () => {
+      flushTimer.current = null;
+      const batch = pending.current; pending.current = [];
+      if (batch.length) setEvents((l) => (l.length + batch.length > EVENT_BUFFER ? [...l, ...batch].slice(-EVENT_BUFFER) : [...l, ...batch]));
+    };
+    const onEvent = (type: string) => (m: Event) => {
+      let raw: RawEvent;
+      try { raw = JSON.parse((m as MessageEvent).data); } catch { return; }
+      raw.type ||= type; raw.data ||= {};
+      const key = eventKey(raw);
+      if (seen.current.has(key)) return;               // server replay after a reconnect
+      seen.current.add(key);
+      if (seen.current.size > EVENT_BUFFER * 3) seen.current = new Set([...seen.current].slice(-EVENT_BUFFER * 2));
+      if (!skip(raw)) {
+        pending.current.push(toFactoryEvent(raw));
+        if (!flushTimer.current) flushTimer.current = setTimeout(flush, 100);
+      }
+      const d = raw.data;
+      if (type === "escalation_requested") showEscalation({ raised_at: raw.ts, ...(d as Escalation) });
+      if (type === "escalation_resolved" || (type === "human_input" && d.kind === "escalation_answer"))
+        setEsc((cur) => (!d.id || cur?.id === d.id ? null : cur));
+      if (type === "telemetry_sent") setTel((t) => ({ at: d.ok ? Date.parse(raw.ts) : t?.at ?? null, status: d.status }));
+      if (!CHATTY.has(type)) schedule();
+    };
+    for (const type of EVENT_TYPES) es.addEventListener(type, onEvent(type));
+    return () => {
+      clearInterval(poll); es.close();
+      if (timer.current) clearTimeout(timer.current);
+      if (flushTimer.current) clearTimeout(flushTimer.current);
+      timer.current = null; flushTimer.current = null;
+    };
   }, [load, showEscalation, epoch]);
 
   const answer = useCallback(async (text: string) => { if (escRef.current) await postAnswer(escRef.current.id, text); }, []);
-  return { state, stateAt, loaded, conn, log, esc, tel, answer, reload: load };
+  return { state, stateAt, loaded, conn, events, esc, tel, answer, reload: load };
 }
+export type ControlRoom = ReturnType<typeof useControlRoom>;
 
 /** Re-renders every second; use for countdowns. */
 export function useNow(): number {

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -12,7 +13,7 @@ import run_factory
 from backend import preflight
 from backend.app import build_context, create_app
 from backend.core.escalation import EscalationManager
-from backend.models import RunState
+from backend.models import LedgerEntry, RunState, Task
 from tests.conftest import ROOT, make_fixture_repo, make_settings
 
 
@@ -32,10 +33,22 @@ async def test_index_serves_the_control_room(tmp_path):
 def test_ui_source_uses_exactly_the_routes_the_server_offers():
     src = "".join(p.read_text(encoding="utf-8") for p in (ROOT / "frontend" / "src").rglob("*.ts*"))
     for route in ("/api/events", "/api/state", "/api/change-request", "/api/run", "/api/diff",
-                  "/api/artifacts/", "/api/escalations/"):
+                  "/api/artifacts/", "/api/escalations/", "/api/tasks/"):
         assert route in src
     # model and repo text is only ever rendered as text
     assert "dangerouslySetInnerHTML" not in src and "innerHTML" not in src
+
+
+def test_ui_listens_for_every_event_type_the_backend_emits():
+    """EventSource drops named events nobody listens for, so a new emit() must reach the UI list."""
+    import re
+    emit = re.compile(r'(?:\bemit|_emit|_event|\blog|\.event)\(\s*"([a-z_]+)"|Event\(type="([a-z_]+)"')
+    emitted = {a or b for p in (ROOT / "backend").rglob("*.py")
+               for a, b in emit.findall(p.read_text(encoding="utf-8"))}
+    ui = (ROOT / "frontend" / "src" / "lib" / "events.ts").read_text(encoding="utf-8")
+    listed = set(re.findall(r'"([a-z_]+)"', ui.split("EVENT_TYPES = [", 1)[1].split("] as const", 1)[0]))
+    assert {"task_failed_check", "agent_started", "commit"} <= emitted   # the scan itself works
+    assert emitted - listed == set()
 
 
 # ---- state ------------------------------------------------------------------------------------
@@ -133,6 +146,33 @@ async def test_change_request_route_still_queues_text(tmp_path):
         assert (await c.post("/api/change-request", json={"text": " "})).status_code == 422
         r = await c.post("/api/change-request", json={"text": "make it 5xx-safe"})
     assert r.status_code == 200 and r.json()["operator_relayed"] is True
+
+
+# ---- task detail ------------------------------------------------------------------------------------
+async def test_task_detail_has_usage_its_own_events_and_the_commit_patch(tmp_path):
+    work, _ = make_fixture_repo(tmp_path, files={"a.txt": "one\n"})
+    (work / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(work), "commit", "-qam", "feat(T-01): two"], check=True)
+    sha = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], check=True,
+                         capture_output=True, text=True).stdout.strip()
+    ctx = build_context(make_settings(), work / ".factory", repo=work)
+    t1 = Task(id="T-01", title="Add two", description="d", target_files=["a.txt"],
+              test_targets=[], status="DONE", commit_sha=sha, pushed=True)
+    t2 = Task(id="T-02", title="Later", description="d", target_files=[], test_targets=[])
+    ctx.store.save(RunState(run_id="r1", repo=str(work), feature="f", stage="LISTEN", tasks=[t1, t2]))
+    await ctx.store.event("task_status", task="T-01", status="RUNNING")
+    await ctx.store.event("task_status", task="T-02", status="RUNNING")
+    await ctx.store.event("commit", sha=sha, message="feat(T-01): two")   # names no task
+    ctx.ledger.record(LedgerEntry(key="k", task_id="T-01", stage="BUILD", tier="coding", model="m",
+                                  prompt_tokens=100, completion_tokens=20, cost_usd=0.5))
+    async with client_for(ctx) as c:
+        r = await c.get("/api/tasks/T-01")
+        assert (await c.get("/api/tasks/T-99")).status_code == 404
+    body = r.json()
+    assert body["task"]["title"] == "Add two"
+    assert body["usage"]["turns"] == 1 and body["usage"]["total_tokens"] == 120
+    assert [e["data"]["task"] for e in body["events"]] == ["T-01"]
+    assert body["diff_kind"] == "commit" and "+two" in body["diff"]
 
 
 # ---- preflight --------------------------------------------------------------------------------------

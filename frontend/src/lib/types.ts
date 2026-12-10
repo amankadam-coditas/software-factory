@@ -1,6 +1,15 @@
 export type Task = {
   id: string; title: string; origin?: string; status: string; retries: number;
   commit_sha?: string | null; pushed?: boolean;
+  description?: string; kind?: "feature" | "dependency" | "test"; depends_on?: string[];
+  target_files?: string[]; contract_tokens?: string[]; acceptance_ref?: string[];
+  standards_rules?: string[]; test_targets?: string[]; model?: string | null;
+  base_sha?: string | null; replanned?: boolean; notes?: string[];
+};
+export type TaskUsage = { task_id: string; turns: number; prompt_tokens: number; completion_tokens: number; total_tokens: number; cost_usd: number };
+export type TaskDetailDto = {
+  task: Task; usage: TaskUsage; diff: string; diff_kind: "commit" | "working" | null;
+  events: { ts: string; type: string; data: Record<string, any> }[];
 };
 export type ChangeRequest = { id: string; text: string; failed?: boolean; absorbed?: boolean; planned?: boolean };
 export type Escalation = { id: string; question: string; proposed_default: string; raised_at?: string; timeout_s?: number };
@@ -12,6 +21,7 @@ export type Harness = {
 export type RunStateDto = {
   harness?: Harness;
   stage?: string; running?: boolean; error?: string | null; repo?: string | null; repo_bound?: boolean;
+  run_id?: string; feature?: string; started_at?: string; current_task_id?: string | null; finished?: boolean;
   deadline?: { phase?: string; seconds_to_freeze?: number | null };
   human_interventions?: number;
   telemetry?: Telemetry;
@@ -24,7 +34,7 @@ export type RunStateDto = {
   escalations?: Escalation[];
   escalation_timeout_s?: number;
 };
-export type LogEntry = { id: number; ts: string; kind: "llm" | "agent" | "error"; text: string };
+
 export type Tone = "neutral" | "ok" | "warn" | "bad" | "info";
 export type Project = {
   id: string; name: string; path: string; exists: boolean; remote: string; branch: string;

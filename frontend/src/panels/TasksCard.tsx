@@ -8,7 +8,7 @@ import { Tip } from "@/components/ui/tooltip";
 import { sentence, taskTone } from "@/lib/format";
 import type { Task } from "@/lib/types";
 
-export function TasksCard({ tasks, loaded, limit }: { tasks?: Task[]; loaded: boolean; limit?: number }) {
+export function TasksCard({ tasks, loaded, limit, onOpen }: { tasks?: Task[]; loaded: boolean; limit?: number; onOpen?: (id: string) => void }) {
   const rows = limit ? tasks?.slice(0, limit) : tasks;
   const done = tasks?.filter((t) => t.status === "DONE").length ?? 0;
   return (
@@ -23,7 +23,9 @@ export function TasksCard({ tasks, loaded, limit }: { tasks?: Task[]; loaded: bo
       ) : (
         <ul className="py-1">
           {rows.map((t) => (
-            <li key={t.id} className="flex h-9 min-w-0 items-center gap-2 px-4 text-body transition-[background-color] duration-150 ease-ui-out hover:bg-surface-hover">
+            <li key={t.id}>
+              <button type="button" onClick={() => onOpen?.(t.id)} disabled={!onOpen} aria-label={`Open ${t.id}: ${t.title}`}
+                className="flex h-9 w-full min-w-0 cursor-pointer items-center gap-2 px-4 text-left text-body outline-none transition-[background-color] duration-150 ease-ui-out hover:bg-surface-hover focus-visible:bg-surface-hover focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset disabled:cursor-default">
               <span className="w-12 shrink-0 font-mono text-caption tabular-nums text-muted-foreground">{t.id}</span>
               <Tip label={sentence(t.status)}><span className="inline-flex" aria-label={sentence(t.status)}><TaskStatusIcon status={t.status} /></span></Tip>
               <span className="min-w-0 flex-1 truncate" title={t.title}>{t.title}</span>
@@ -42,6 +44,7 @@ export function TasksCard({ tasks, loaded, limit }: { tasks?: Task[]; loaded: bo
                   {t.pushed ? <CloudCheck className="size-4 text-success" /> : <CloudOff className="size-4 text-faint-foreground" />}
                 </span>
               </Tip>
+              </button>
             </li>
           ))}
         </ul>
