@@ -1,0 +1,299 @@
+"""Pydantic models shared across modules (see spec: Data contracts)."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Stage(str, Enum):
+    IDLE = "IDLE"
+    SCOUT = "SCOUT"
+    PLAN = "PLAN"
+    BUILD = "BUILD"
+    VERIFY = "VERIFY"
+    QA = "QA"
+    GATE = "GATE"
+    LISTEN = "LISTEN"
+    WAITING_FOR_HUMAN = "WAITING_FOR_HUMAN"
+    DONE = "DONE"
+    FAILED = "FAILED"
+
+
+class DeadlinePhase(str, Enum):
+    NORMAL = "NORMAL"
+    LEAN = "LEAN"
+    WRAP_UP = "WRAP_UP"
+    LOCKDOWN = "LOCKDOWN"
+
+
+TaskStatus = Literal["PENDING", "RUNNING", "VERIFYING", "DONE", "NEEDS_REPLAN",
+                     "SKIPPED", "CANCELLED"]
+
+
+class Task(BaseModel):
+    id: str
+    title: str
+    description: str
+    kind: Literal["feature", "dependency", "test"] = "feature"
+    origin: str = "initial"
+    depends_on: list[str] = []
+    target_files: list[str]
+    contract_tokens: list[str] = []
+    acceptance_ref: list[str] = []
+    standards_rules: list[str] = []
+    test_targets: list[str]
+    status: TaskStatus = "PENDING"
+    retries: int = 0
+    model: str | None = None
+    session_id: str | None = None
+    base_sha: str | None = None
+    commit_sha: str | None = None
+    pushed: bool = False
+    replanned: bool = False
+    notes: list[str] = []
+
+
+class AcceptanceCriterion(BaseModel):
+    id: str
+    given: str
+    when: str
+    then: str
+
+
+class PlanOutput(BaseModel):
+    """What the plan agent must return as JSON."""
+    feature_summary: str
+    scope_in: list[str]
+    scope_out: list[str]
+    acceptance: list[AcceptanceCriterion]
+    contracts: list[str]
+    standards_matrix: list[str] = []
+    tasks: list[Task]
+    assumptions: list[str] = []
+    escalations: list[str] = []
+
+
+class Spec(BaseModel):
+    feature_summary: str
+    scope_in: list[str] = []
+    scope_out: list[str] = []
+    acceptance: list[AcceptanceCriterion] = []
+    contracts: list[str] = []
+    standards_matrix: list[str] = []
+    assumptions: list[str] = []
+
+
+class Plan(BaseModel):
+    spec: Spec
+    tasks: list[Task]
+    cancel_task_ids: list[str] = []
+    factory_tests_to_update: list[str] = []
+    escalations: list[str] = []
+
+
+class ContractToken(BaseModel):
+    token: str
+    kind: str
+    source: str = "feature"
+
+
+class TestResult(BaseModel):
+    __test__ = False  # not a pytest class
+    id: str                                   # "path::name" or "path::suite name"
+    file: str | None = None
+    name: str
+    outcome: Literal["passed", "failed", "error", "skipped"]
+    message: str = ""
+    duration_s: float = 0.0
+
+
+class TestRun(BaseModel):
+    __test__ = False
+    results: list[TestResult] = []
+    exit_code: int | None = None
+    timed_out: bool = False
+    coarse: bool = False
+    duration_s: float = 0.0
+    output_tail: str = ""
+    command: list[str] = []
+    stack_root: str = "."
+    # Counts parsed from the summary line when no structured output exists (coarse runs).
+    summary_counts: dict[str, int] = {}
+
+    @property
+    def passed_ids(self) -> set[str]:
+        return {r.id for r in self.results if r.outcome == "passed"}
+
+    @property
+    def failed_ids(self) -> set[str]:
+        return {r.id for r in self.results if r.outcome in ("failed", "error")}
+
+    @property
+    def n_passed(self) -> int:
+        return len(self.passed_ids)
+
+    @property
+    def n_failed(self) -> int:
+        return len(self.failed_ids)
+
+    @property
+    def ok(self) -> bool:
+        return not self.timed_out and self.exit_code == 0
+
+
+class ChangeRequest(BaseModel):
+    id: str
+    text: str
+    channel: Literal["http", "inbox", "poller"]
+    operator_relayed: bool = False
+    received_at: datetime = Field(default_factory=utcnow)
+    absorbed: bool = False
+    absorbed_at: datetime | None = None
+
+
+class Escalation(BaseModel):
+    id: str
+    question: str
+    proposed_default: str
+    context: dict[str, Any] = {}
+    raised_at: datetime = Field(default_factory=utcnow)
+    response: str | None = None
+    auto_resolved: bool = False
+
+
+class Event(BaseModel):
+    ts: datetime = Field(default_factory=utcnow)
+    type: str
+    data: dict[str, Any] = {}
+
+
+class LedgerEntry(BaseModel):
+    ts: datetime = Field(default_factory=utcnow)
+    key: str
+    task_id: str
+    stage: str
+    tier: str
+    model: str
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    cost_usd: float = 0.0
+    cost_source: Literal["upstream", "price_table", "estimate", "none"] = "none"
+    latency_ms: int = 0
+    status: int = 0
+    stream: bool = False
+    failovers: int = 0
+    error: str | None = None
+
+
+class KeyInfo(BaseModel):
+    key: str
+    task_id: str
+    stage: str
+    tier: Literal["coding", "fast"]
+    optional: bool = False
+    cr_task: bool = False
+    pinned_model: str | None = None
+    revoked: bool = False
+
+
+class RunState(BaseModel):
+    run_id: str
+    repo: str
+    feature: str
+    stage: str = Stage.IDLE.value
+    started_at: datetime = Field(default_factory=utcnow)
+    base_commit_sha: str | None = None
+    last_pushed_sha: str | None = None
+    tasks: list[Task] = []
+    change_requests: list[ChangeRequest] = []
+    human_interventions: int = 0
+    auto_resolved_escalations: int = 0
+    # Checkpoint data beyond the spec's minimum, needed for resume.
+    deadline_phase: str = DeadlinePhase.NORMAL.value
+    current_task_id: str | None = None
+    plan_done: bool = False
+    scout_done: bool = False
+    commits: list[str] = []
+    dark_mode: bool = True
+    finished: bool = False
+
+    def task(self, task_id: str) -> Task | None:
+        return next((t for t in self.tasks if t.id == task_id), None)
+
+
+class TelemetrySnapshot(BaseModel):
+    run_id: str
+    timestamp: str
+    stage: str
+    deadline_phase: str
+    seconds_to_freeze: int
+    active_model: str | None
+    tasks_total: int
+    tasks_done: int
+    tasks_remaining: int
+    tasks_skipped: int
+    commits_count: int
+    latest_commit_sha: str | None
+    latest_pushed_sha: str | None
+    tests_baseline_passed: int
+    tests_current_passed: int
+    tests_current_failed: int
+    tests_regressions: int
+    qa_tests_added: int
+    tokens_prompt: int
+    tokens_completion: int
+    tokens_total: int
+    estimated_cost_usd: float
+    llm_calls: int
+    failover_events: int
+    human_interventions: int
+    operator_relayed_crs: int
+    change_requests_absorbed: int
+    auto_resolved_escalations: int
+
+
+RESULT_FILE = "{RESULT_FILE}"   # placeholder in StackInfo.test_cmd, replaced per run
+
+
+class StackInfo(BaseModel):
+    root: str                                   # package root relative to the repo, "." for top
+    language: Literal["python", "node", "other"]
+    install_cmd: list[str] | None = None        # the install command that succeeded
+    test_cmd: list[str] | None = None           # with per-test reporter flags; see RESULT_FILE
+    test_runner: Literal["pytest", "vitest", "jest", "npm", "unknown"] = "unknown"
+    lint_cmd: list[str] | None = None           # changed files are appended
+    typecheck_cmd: list[str] | None = None
+    typecheck_takes_files: bool = False
+    build_cmd: list[str] | None = None
+    python: str | None = None                   # interpreter used for this stack
+    test_dirs: list[str] = []
+    requirements: list[str] = []                # requirement files to install, relative to root
+    pytest_args: list[str] = []                 # project options found in Makefile, tox or CI
+    default_targets: list[str] = []             # paths the project runs by default (full runs)
+    env: dict[str, str] = {}                    # env vars the project's test script sets
+    notes: list[str] = []
+
+
+class ScoutResult(BaseModel):
+    stacks: list[StackInfo]
+    install_ok: bool
+    baseline: TestRun
+    baseline_runs: dict[str, TestRun] = {}      # per stack root
+    known_failing: set[str] = set()
+    env_blocked: set[str] = set()
+    full_suite_seconds: float = 0.0
+    test_strategy: Literal["full", "targeted"] = "full"
+    services_started: list[str] = []
+
+    @property
+    def baseline_ran(self) -> bool:
+        return any(r.results or r.summary_counts for r in self.baseline_runs.values()) or \
+            bool(self.baseline.results)

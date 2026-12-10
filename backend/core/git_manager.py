@@ -1,0 +1,285 @@
+"""All Git operations on the target repo. The coding agent never commits; this does."""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from pathlib import Path, PurePosixPath
+from typing import Callable
+
+from ..models import Event
+
+AUTHOR_NAME = "ForgeLine"
+AUTHOR_EMAIL = "forgeline@localhost"
+PUSH_ATTEMPTS = 3
+
+_TEST_DIRS = {"tests", "test", "__tests__", "spec", "specs", "e2e", "testing"}
+_PY_TEST_FILE = re.compile(r"^(test_.*|.*_test|conftest)\.py$")
+_JS_TEST_FILE = re.compile(r"^.*\.(test|spec)\.(js|jsx|ts|tsx|mjs|cjs|mts|cts)$")
+_CODE_EXT = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts",
+             ".snap", ".json", ".yaml", ".yml"}
+
+
+class GitError(RuntimeError):
+    pass
+
+
+class PushFailed(GitError):
+    pass
+
+
+_JS_EXT = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
+_SETUP_FILE = re.compile(r"^(jest|vitest|vite)\.(setup|config)(\..*)?\.(js|ts|mjs|cjs|mts|cts)$|"
+                         r"^setupTests\.(js|ts|jsx|tsx)$|^(pytest\.ini|conftest\.py)$")
+
+
+def is_test_file(path: str) -> bool:
+    """Strict: a file a test runner would collect (not fixtures or data under tests/)."""
+    p = PurePosixPath(path.replace("\\", "/"))
+    if _PY_TEST_FILE.match(p.name) and p.name != "conftest.py":
+        return True
+    if _JS_TEST_FILE.match(p.name):
+        return True
+    return "__tests__" in p.parts[:-1] and p.suffix in _JS_EXT
+
+
+def is_protected_test_asset(path: str) -> bool:
+    """Anything that shapes what an original test asserts: test files, every file under a
+    test directory (fixtures, data, snapshots), jest snapshots and runner setup files."""
+    p = PurePosixPath(path.replace("\\", "/"))
+    if is_test_path(path) or "__snapshots__" in p.parts[:-1] or p.suffix == ".snap":
+        return True
+    if any(part in _TEST_DIRS for part in p.parts[:-1]):
+        return True
+    return bool(_SETUP_FILE.match(p.name))
+
+
+def is_test_path(path: str) -> bool:
+    """True if `path` looks like a test file for Python or JS/TS."""
+    p = PurePosixPath(path.replace("\\", "/"))
+    name = p.name
+    if _PY_TEST_FILE.match(name) or _JS_TEST_FILE.match(name):
+        return True
+    in_test_dir = any(part in _TEST_DIRS for part in p.parts[:-1])
+    return in_test_dir and p.suffix in _CODE_EXT
+
+
+class GitManager:
+    def __init__(self, repo: Path, remote: str, branch: str, *, auto_push: bool = True,
+                 timeout_s: int = 120, emit: Callable[[Event], None] | None = None) -> None:
+        self.repo = Path(repo).resolve()
+        self.remote = remote
+        self.branch = branch
+        self.auto_push = auto_push
+        self.timeout_s = timeout_s
+        self._emit = emit
+        self.factory_dir = self.repo / ".factory"
+        self._orig_path = self.factory_dir / "original_tests.json"
+        self._factory_path = self.factory_dir / "factory_tests.json"
+        self._base_path = self.factory_dir / "base_commit"
+        try:
+            self.base_commit_sha: str | None = self._base_path.read_text(encoding="utf-8").strip() or None
+        except OSError:
+            self.base_commit_sha = None
+        self._original: set[str] = self._load_set(self._orig_path)
+        self._factory: set[str] = self._load_set(self._factory_path)
+
+    # ---- plumbing ------------------------------------------------------------
+    async def _git(self, *args: str, check: bool = True, timeout: int | None = None) -> tuple[int, str, str]:
+        proc = await asyncio.create_subprocess_exec(
+            "git", *args, cwd=str(self.repo),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            stdin=asyncio.subprocess.DEVNULL)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout or self.timeout_s)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise GitError(f"git {' '.join(args)} timed out")
+        so = out.decode("utf-8", "replace")
+        se = err.decode("utf-8", "replace")
+        if check and proc.returncode != 0:
+            raise GitError(f"git {' '.join(args)} failed ({proc.returncode}): {se.strip() or so.strip()}")
+        return proc.returncode, so, se
+
+    def _event(self, type_: str, **data) -> None:
+        if self._emit:
+            self._emit(Event(type=type_, data=data))
+
+    @staticmethod
+    def _load_set(path: Path) -> set[str]:
+        try:
+            return set(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            return set()
+
+    @staticmethod
+    def _save_set(path: Path, items: set[str]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(sorted(items), indent=2), encoding="utf-8")
+
+    # ---- setup ---------------------------------------------------------------
+    async def setup(self) -> str:
+        """Check out the target branch, exclude .factory/, verify push access and
+        snapshot the original test files. Returns base_commit_sha."""
+        self.factory_dir.mkdir(parents=True, exist_ok=True)
+        self._exclude_factory_dir()
+        current = (await self._git("rev-parse", "--abbrev-ref", "HEAD"))[1].strip()
+        if current != self.branch:
+            code, _, _ = await self._git("rev-parse", "--verify", "--quiet",
+                                         f"refs/heads/{self.branch}", check=False)
+            if code == 0:
+                await self._git("checkout", self.branch)
+            else:
+                await self._git("fetch", self.remote, self.branch, check=False)
+                code, _, _ = await self._git("rev-parse", "--verify", "--quiet",
+                                             f"refs/remotes/{self.remote}/{self.branch}", check=False)
+                if code == 0:
+                    await self._git("checkout", "-b", self.branch, f"{self.remote}/{self.branch}")
+                else:
+                    await self._git("checkout", "-b", self.branch)
+        if self.base_commit_sha is None or not self._orig_path.exists():
+            self.base_commit_sha = await self.head()
+        if self.auto_push:
+            code, _, err = await self._git("push", "--dry-run", self.remote,
+                                           f"HEAD:refs/heads/{self.branch}", check=False)
+            if code != 0:
+                raise PushFailed(f"push dry-run failed: {err.strip()}")
+        if not self._orig_path.exists():
+            files = (await self._git("ls-files", "-z"))[1].split("\0")
+            self._original = {f for f in files if f and is_protected_test_asset(f)}
+            self._save_set(self._orig_path, self._original)
+            self._base_path.write_text(self.base_commit_sha, encoding="utf-8")
+        self._event("git_setup", base_commit_sha=self.base_commit_sha, branch=self.branch,
+                    original_tests=len(self._original))
+        return self.base_commit_sha
+
+    def _exclude_factory_dir(self) -> None:
+        exclude = self.repo / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        text = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+        if ".factory/" not in text.splitlines():
+            if text and not text.endswith("\n"):
+                text += "\n"
+            exclude.write_text(text + ".factory/\n", encoding="utf-8")
+
+    # ---- queries -------------------------------------------------------------
+    async def head(self) -> str:
+        return (await self._git("rev-parse", "HEAD"))[1].strip()
+
+    async def _untracked(self) -> list[str]:
+        out = (await self._git("ls-files", "--others", "--exclude-standard", "-z"))[1]
+        return [f for f in out.split("\0") if f and not f.startswith(".factory/")]
+
+    async def changed_files(self, since: str) -> list[str]:
+        """Files changed since `since`: committed, staged, unstaged and untracked."""
+        # --no-renames: a renamed original test must show up under its old path too.
+        out = (await self._git("diff", "--no-renames", "--name-only", "-z", since))[1]
+        files = {f for f in out.split("\0") if f}
+        files.update(await self._untracked())
+        return sorted(f for f in files if not f.startswith(".factory/"))
+
+    async def diff(self, since: str) -> str:
+        """Unified diff of the working tree against `since`, untracked files included."""
+        text = (await self._git("diff", "--no-color", since))[1]
+        parts = [text] if text else []
+        for rel in await self._untracked():
+            p = self.repo / rel
+            try:
+                body = p.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            lines = body.splitlines()
+            hunk = [f"diff --git a/{rel} b/{rel}", "new file mode 100644", "--- /dev/null",
+                    f"+++ b/{rel}", f"@@ -0,0 +1,{len(lines)} @@"]
+            hunk += ["+" + ln for ln in lines]
+            parts.append("\n".join(hunk) + "\n")
+        return "".join(p if p.endswith("\n") else p + "\n" for p in parts)
+
+    async def touched_original_tests(self) -> list[str]:
+        """Original test assets that differ from base_commit_sha or no longer exist,
+        whatever happened in between (edits, deletes, renames, mode changes)."""
+        if not self._original or not self.base_commit_sha:
+            return []
+        out = (await self._git("diff", "--no-renames", "--name-only", "-z",
+                               self.base_commit_sha, "--", ":/"))[1]
+        changed = {f for f in out.split("\0") if f}
+        touched = {f for f in changed if f in self._original}
+        touched |= {f for f in self._original if not (self.repo / f).exists()}
+        return sorted(touched)
+
+    async def is_clean(self) -> bool:
+        out = (await self._git("status", "--porcelain"))[1]
+        return not out.strip()
+
+    async def log_stat(self, since: str) -> str:
+        return (await self._git("log", "--stat", "--no-color", f"{since}..HEAD"))[1]
+
+    # ---- mutations -----------------------------------------------------------
+    async def commit(self, message: str) -> str:
+        await self._git("add", "-A")
+        code, _, _ = await self._git("diff", "--cached", "--quiet", check=False)
+        if code == 0:
+            raise GitError("nothing to commit")
+        await self._git("-c", f"user.name={AUTHOR_NAME}", "-c", f"user.email={AUTHOR_EMAIL}",
+                        "commit", "--no-verify", "-m", message)
+        sha = await self.head()
+        self._event("commit", sha=sha, message=message)
+        return sha
+
+    async def push(self) -> None:
+        """Push HEAD to the target branch. 3 attempts, then PushFailed."""
+        if not self.auto_push:
+            return
+        last = ""
+        for attempt in range(1, PUSH_ATTEMPTS + 1):
+            code, _, err = await self._git("push", self.remote, f"HEAD:refs/heads/{self.branch}",
+                                           check=False)
+            if code == 0:
+                sha = await self.head()
+                self._event("push", sha=sha, attempt=attempt)
+                return
+            last = err.strip()
+            await asyncio.sleep(min(2 ** attempt, 8) * 0.25)
+        self._event("error", where="push", message=last)
+        raise PushFailed(last)
+
+    async def remote_head(self) -> str | None:
+        code, out, _ = await self._git("ls-remote", self.remote, f"refs/heads/{self.branch}",
+                                       check=False)
+        if code != 0 or not out.strip():
+            return None
+        return out.split()[0]
+
+    async def reset_hard(self, sha: str) -> None:
+        """Reset to `sha` and remove untracked files. Ignored files (.factory/,
+        node_modules, venvs) survive because clean runs without -x."""
+        await self._git("reset", "--hard", sha)
+        await self._git("clean", "-fd", "-e", ".factory/")
+        self._event("reset", sha=sha)
+
+    # ---- test-file registries -----------------------------------------------
+    def is_original_test(self, path: str) -> bool:
+        return path.replace("\\", "/") in self._original
+
+    def register_factory_test(self, path: str) -> None:
+        path = path.replace("\\", "/")
+        if path in self._original:
+            raise ValueError(f"{path} is an original test and cannot become a factory test")
+        self._factory.add(path)
+        self._save_set(self._factory_path, self._factory)
+
+    def unregister_factory_test(self, path: str) -> None:
+        self._factory.discard(path.replace("\\", "/"))
+        self._save_set(self._factory_path, self._factory)
+
+    def is_factory_test(self, path: str) -> bool:
+        return path.replace("\\", "/") in self._factory
+
+    @property
+    def original_tests(self) -> set[str]:
+        return set(self._original)
+
+    @property
+    def factory_tests(self) -> set[str]:
+        return set(self._factory)
