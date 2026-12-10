@@ -1,8 +1,9 @@
-import { Moon, Play, Sun } from "lucide-react";
+import { ChevronRight, Moon, Play, Sun } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Tip } from "@/components/ui/tooltip";
 import { fmtSecs } from "@/lib/format";
 import { useNow, type useControlRoom } from "@/lib/useControlRoom";
+import { HarnessChip } from "./HarnessChip";
 
 export function useFreeze(cr: ReturnType<typeof useControlRoom>) {
   const now = useNow();
@@ -26,18 +27,23 @@ export function Header({ cr, title, dark, onTheme, canStart, onStart }: {
   const tel = useTelemetryText(cr);
   return (
     <header className="flex h-12 shrink-0 items-center gap-2 border-b bg-background px-4 text-body">
-      <span className="text-muted-foreground">Control room</span>
-      <span className="text-faint-foreground">/</span>
+      <span className="hidden text-muted-foreground sm:inline">Control room</span>
+      <ChevronRight className="hidden size-3 text-faint-foreground sm:block" aria-hidden />
       <span className="truncate font-medium">{title}</span>
       <div className="flex-1" />
       <div className="hidden items-center gap-4 text-label text-muted-foreground lg:flex">
         <span>Freeze in <b className="font-medium tabular-nums text-foreground">{freeze}</b></span>
         <span>Telemetry <b className="font-medium text-foreground">{tel}</b></span>
       </div>
-      <Tip label={dark ? "Light mode" : "Dark mode"}>
+      <HarnessChip harness={cr.state?.harness} />
+      <Tip label={dark ? "Light mode" : "Dark mode"} shortcut="T">
         <Button variant="ghost" size="icon-sm" onClick={onTheme} aria-label="Toggle theme">{dark ? <Sun /> : <Moon />}</Button>
       </Tip>
-      {canStart && <Button size="sm" onClick={onStart}><Play className="size-3.5" />Start run</Button>}
+      {canStart && (
+        <Tip label="Start a run" shortcut="N">
+          <Button size="sm" onClick={onStart}><Play className="size-3.5" />Start run</Button>
+        </Tip>
+      )}
     </header>
   );
 }

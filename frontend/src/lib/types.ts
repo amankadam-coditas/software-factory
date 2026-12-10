@@ -5,7 +5,12 @@ export type Task = {
 export type ChangeRequest = { id: string; text: string; failed?: boolean; absorbed?: boolean; planned?: boolean };
 export type Escalation = { id: string; question: string; proposed_default: string; raised_at?: string; timeout_s?: number };
 export type Telemetry = { configured?: boolean; last_sent_at?: string | null; last_status?: number | null };
+export type Harness = {
+  name: string; version?: string | null; version_source?: "detected" | "pinned" | null;
+  custom_bin?: boolean; model?: string | null; fast_model?: string | null; fallbacks?: number;
+};
 export type RunStateDto = {
+  harness?: Harness;
   stage?: string; running?: boolean; error?: string | null; repo?: string | null; repo_bound?: boolean;
   deadline?: { phase?: string; seconds_to_freeze?: number | null };
   human_interventions?: number;

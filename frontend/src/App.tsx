@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useProjects } from "@/lib/useProjects";
 import { ProjectSwitcher } from "@/panels/ProjectSwitcher";
 import { PreflightCard } from "@/panels/PreflightCard";
@@ -23,11 +23,23 @@ export function App() {
   const cr = useControlRoom(projects.epoch);
   const activeProject = projects.data?.projects.find((p) => p.active);
   const theme = useTheme();
+  const toggleTheme = theme.toggle;
   const [view, setView] = useState<View>("overview");
   const [startOpen, setStartOpen] = useState(false);
   const st = cr.state;
   const stage = st?.stage || "IDLE";
   const canStart = !!st && !st.running && ["IDLE", "DONE", "FAILED"].includes(stage);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || startOpen) return;
+      const t = e.target as HTMLElement | null;
+      if (t?.closest("input, textarea, select, [contenteditable=true], [role=dialog], [role=menu]")) return;
+      if (e.key.toLowerCase() === "t") toggleTheme();
+      else if (e.key.toLowerCase() === "n" && canStart) { setStartOpen(true); e.preventDefault(); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [startOpen, canStart, toggleTheme]);
   const counts = { tasks: st?.tasks?.length ?? 0, changes: st?.change_requests?.length ?? 0, log: cr.log.length };
 
   return (
@@ -41,7 +53,7 @@ export function App() {
                 title={VIEWS.find((v) => v.value === view)!.label} />
               <div className="flex flex-col gap-2 border-b border-border py-2 md:hidden">
                 <ProjectSwitcher projects={projects} />
-                <div className="overflow-x-auto px-4">
+                <div className="overflow-x-auto px-4 [scrollbar-width:none]">
                 <Segmented value={view} onValueChange={setView} items={VIEWS.map((v) => ({ value: v.value, label: v.label.split(" ")[0] }))} />
                 </div>
               </div>

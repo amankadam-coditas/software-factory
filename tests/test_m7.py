@@ -55,6 +55,7 @@ async def test_state_reports_deadline_budget_telemetry_and_open_escalations(tmp_
         assert 1700 < st["deadline"]["seconds_to_freeze"] <= 1800
         assert st["budget"] == {"max_usd": 3.0, "reserve_usd": 1.0}
         assert st["telemetry"]["configured"] is True
+        assert st["harness"]["name"] == "OpenCode" and st["harness"]["custom_bin"] in (True, False)
         assert [e["question"] for e in st["escalations"]] == ["Which db?"]
         r = await c.post(f"/api/escalations/{st['escalations'][0]['id']}/answer",
                          json={"response": "postgres"})

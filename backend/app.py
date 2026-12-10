@@ -111,6 +111,19 @@ def switch_repo(ctx: AppContext, repo: Path) -> None:
         ctx.extras.pop(k, None)
 
 
+def _harness_info(s: Settings, runner: Any) -> dict[str, Any]:
+    """The coding harness the agents run in. Cheap: never spawns a process."""
+    caps = getattr(runner, "_caps", None) or {}
+    pinned = s.OPENCODE_VERSION.strip()
+    return {"name": "OpenCode",
+            "version": caps.get("version") or pinned or None,
+            "version_source": "detected" if caps.get("version") else "pinned" if pinned else None,
+            "custom_bin": bool(s.OPENCODE_BIN.strip()),
+            "model": s.MODEL_CODING_PRIMARY or None,
+            "fast_model": s.MODEL_FAST or None,
+            "fallbacks": len(s.coding_chain[1:])}
+
+
 def run_active(ctx: AppContext) -> bool:
     task = ctx.extras.get("run_task")
     if task is not None and not task.done():
@@ -160,6 +173,7 @@ def create_app(ctx: AppContext) -> FastAPI:
         data["escalations"] = [json.loads(e.model_dump_json()) for e in mgr.pending()] if mgr else []
         data["running"] = run_active(ctx)
         data["repo_bound"] = ctx.repo is not None
+        data["harness"] = _harness_info(s, ctx.extras.get("runner"))
         return data
 
     def registry() -> ProjectRegistry:

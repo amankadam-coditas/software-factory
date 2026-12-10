@@ -6,6 +6,8 @@ import type { Conn } from "@/lib/useControlRoom";
 import type { RunStateDto } from "@/lib/types";
 import type { ProjectsApi } from "@/lib/useProjects";
 import { ProjectSwitcher } from "./ProjectSwitcher";
+import { harnessDetail, harnessText } from "./HarnessChip";
+import { Tip } from "@/components/ui/tooltip";
 
 export type View = "overview" | "tasks" | "changes" | "artifacts" | "log" | "preflight";
 
@@ -48,6 +50,10 @@ export function Sidebar({ view, onView, counts, state, conn, projects, className
         <div className="flex items-center justify-between"><span className="text-muted-foreground">Deadline</span><Badge tone={phaseTone(phase)} dot>{sentence(phase)}</Badge></div>
         <div className="flex items-center justify-between"><span className="text-muted-foreground">Stream</span>
           <Badge tone={conn === "live" ? "ok" : conn === "reconnecting" ? "warn" : "bad"} dot>{sentence(conn)}</Badge></div>
+        <div className="flex items-center justify-between gap-2"><span className="text-muted-foreground">Harness</span>
+          <Tip label={harnessDetail(state?.harness)}>
+            <span tabIndex={0} className="min-w-0 truncate rounded-sm font-mono text-caption text-foreground outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring">{harnessText(state?.harness)}</span>
+          </Tip></div>
       </div>
     </aside>
   );

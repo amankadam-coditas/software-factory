@@ -21,7 +21,7 @@ export function ProjectSwitcher({ projects }: { projects: ProjectsApi }) {
   return (
     <>
       <Menu.Root>
-        <Menu.Trigger className="mx-2 flex h-9 min-w-0 cursor-pointer items-center gap-2 rounded-lg border border-border bg-background px-2 text-left text-body outline-none transition-colors hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 data-popup-open:bg-muted">
+        <Menu.Trigger className="mx-2 flex h-9 w-[calc(100%-1rem)] min-w-0 cursor-pointer items-center gap-2 rounded-lg border border-border bg-background px-2 text-left text-body outline-none transition-colors hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 data-popup-open:bg-muted">
           <FolderGit2 className="size-4 shrink-0 text-muted-foreground" />
           <span className="min-w-0 flex-1 truncate font-medium">{active?.name ?? "Select a project"}</span>
           <ChevronsUpDown className="size-3.5 shrink-0 text-faint-foreground" />
