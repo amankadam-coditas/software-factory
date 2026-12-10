@@ -36,7 +36,8 @@ export type RunStateDto = {
   tests_regressions?: number; qa_tests_added?: number;
   /** Newest test_run event: null until any suite has run. */
   tests_last_run?: { ts?: string; stage?: string; task?: string; passed?: boolean; n_passed?: number; n_failed?: number; reasons?: string[] } | null;
-  ledger?: { total_tokens?: number; cost_usd?: number; calls?: number; failovers?: number };
+  /** The current run's usage (what the budget counts); project_* cover every run of the project. */
+  ledger?: { total_tokens?: number; cost_usd?: number; calls?: number; failovers?: number; project_cost_usd?: number; project_calls?: number };
   budget?: { max_usd?: number; reserve_usd?: number };
   change_requests?: ChangeRequest[];
   escalations?: Escalation[];

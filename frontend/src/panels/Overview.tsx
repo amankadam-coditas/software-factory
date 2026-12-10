@@ -98,7 +98,7 @@ export function Overview({ cr, ctl, onView, onOpenTask }: { cr: ReturnType<typeo
           </CardContent>
         </Card>
         <Card>
-          <CardHeader title="Spend"><Button variant="ghost" size="sm" onClick={() => onView("history")}>Run history</Button></CardHeader>
+          <CardHeader title="Spend · this run"><Button variant="ghost" size="sm" onClick={() => onView("history")}>Run history</Button></CardHeader>
           <CardContent className="flex flex-col gap-4">
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
               <Stat label="Cost" value={usd(cost, 4)} />
@@ -119,6 +119,9 @@ export function Overview({ cr, ctl, onView, onOpenTask }: { cr: ReturnType<typeo
                     {reserve > 0 && <> · {cost >= reserveAt ? <span className="text-warning">into the change-request reserve</span> : `reserve for change requests starts at ${usd(reserveAt)}`}</>}</>
                   : "No budget set"}
               </p>
+              {(l.project_cost_usd ?? 0) > cost + 0.00005 && (
+                <p className="mt-1 text-caption text-muted-foreground">{usd(l.project_cost_usd ?? 0)} across all runs of this project; earlier runs don't count toward this run's budget.</p>
+              )}
             </div>
             {!!st?.run_id && (l.calls || 0) > 0 && (
               <div className="flex flex-col gap-2 border-t border-border pt-4">

@@ -49,8 +49,10 @@ class Orchestrator:
                  escalations: Any = None, telemetry: Any = None, *,
                  scout_fn: ScoutFn | None = None, standards: CompiledStandards | None = None,
                  listen: bool = False, watch_interval_s: float = 5.0,
-                 inbox_interval_s: float = 2.0, listen_heartbeat_s: float = 30.0) -> None:
+                 inbox_interval_s: float = 2.0, listen_heartbeat_s: float = 30.0,
+                 ledger: Any = None) -> None:
         self.settings = settings
+        self.ledger = ledger          # scoped to this run on run()/resume(): the budget is per run
         self.store = store
         self.git = git
         self.repo = git.repo
@@ -112,6 +114,8 @@ class Orchestrator:
         self.state = RunState(run_id=uuid.uuid4().hex[:12], repo=str(self.repo),
                               feature=feature, dark_mode=self.settings.DARK_FACTORY_MODE,
                               deadline_phase=self.governor.phase().value)
+        if self.ledger is not None:
+            self.ledger.begin_run(self.state.started_at)
         self.checkpoint()
         self.emit("run_started", run_id=self.state.run_id, feature=feature,
                   deadline_phase=self.state.deadline_phase,
@@ -123,6 +127,8 @@ class Orchestrator:
         if st is None:
             raise RuntimeError(f"no run to resume in {self.factory}")
         self.state = st
+        if self.ledger is not None:
+            self.ledger.begin_run(st.started_at)
         if st.change_requests:
             self.crs.restore(st.change_requests)
         if self.crs.all():
@@ -817,7 +823,7 @@ def build_orchestrator(ctx: Any, *, scout_fn: ScoutFn | None = None,
     telemetry = TelemetryReporter(s, ctx.factory_dir, ctx.store, ctx.ledger, governor=governor)
     orch = Orchestrator(s, ctx.store, git, governor, ctx.extras.get("crs"),
                         escalations=escalations, telemetry=telemetry,
-                        scout_fn=scout_fn, listen=listen)
+                        scout_fn=scout_fn, listen=listen, ledger=ctx.ledger)
     ctx.extras.update(git=git, orchestrator=orch, runner=runner, governor=governor,
                       crs=orch.crs, escalations=escalations, telemetry=telemetry)
     return orch

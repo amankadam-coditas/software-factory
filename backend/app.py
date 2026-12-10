@@ -132,12 +132,18 @@ class AppContext:
     extras: dict[str, Any] = field(default_factory=dict)   # orchestrator, git, crs ...
 
 
+def _run_since(store: StateStore) -> Any:
+    """When the project's current run began: its spend is what the budget and UI count."""
+    st = store.load()
+    return st.started_at if st is not None else None
+
+
 def build_context(settings: Settings, factory_dir: Path, repo: Path | None = None,
                   projects_file: Path | None = None) -> AppContext:
     factory_dir = Path(factory_dir)
     factory_dir.mkdir(parents=True, exist_ok=True)
     store = StateStore(factory_dir)
-    ledger = Ledger(factory_dir / "ledger.jsonl")
+    ledger = Ledger(factory_dir / "ledger.jsonl", since=_run_since(store))
     proxy = ProxyService(settings, ledger, KeyRegistry(), emit=store.emit_nowait)
     crs = ChangeRequestQueue(factory_dir, emit=store.emit_nowait, poll_url=settings.CR_POLL_URL)
     return AppContext(settings=settings, factory_dir=factory_dir, store=store, ledger=ledger,
@@ -152,7 +158,7 @@ def bind_repo(ctx: AppContext, repo: Path) -> None:
     factory_dir.mkdir(parents=True, exist_ok=True)
     ctx.repo, ctx.factory_dir = Path(repo), factory_dir
     ctx.store = StateStore(factory_dir)
-    ctx.ledger = Ledger(factory_dir / "ledger.jsonl")
+    ctx.ledger = Ledger(factory_dir / "ledger.jsonl", since=_run_since(ctx.store))
     ctx.proxy.ledger = ctx.ledger
     ctx.proxy.emit = ctx.store.emit_nowait
     ctx.extras["crs"] = ChangeRequestQueue(factory_dir, emit=ctx.store.emit_nowait,
@@ -238,6 +244,9 @@ def create_app(ctx: AppContext) -> FastAPI:
         totals = ctx.ledger.totals()
         data["ledger"] = json.loads(totals.model_dump_json())
         data["ledger"]["total_tokens"] = totals.total_tokens
+        project = ctx.ledger.project_totals()      # every run of this project, for context
+        data["ledger"]["project_cost_usd"] = project.cost_usd
+        data["ledger"]["project_calls"] = project.calls
         s = ctx.settings
         gov = ctx.extras.get("governor")
         freeze = s.CODE_FREEZE_AT
