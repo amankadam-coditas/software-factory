@@ -17,7 +17,12 @@ export function useControlRoom(epoch = 0) {
   const [state, setState] = useState<RunStateDto | null>(null);
   const [stateAt, setStateAt] = useState(0);
   const [loaded, setLoaded] = useState(false);
-  const [conn, setConn] = useState<Conn>("offline");
+  const [conn, setConnRaw] = useState<Conn>("offline");
+  const [connSince, setConnSince] = useState(0);
+  const connRef = useRef<Conn>("offline");
+  const setConn = useCallback((c: Conn) => {
+    if (connRef.current !== c) { connRef.current = c; setConnRaw(c); setConnSince(Date.now()); }
+  }, []);
   const [events, setEvents] = useState<FactoryEvent[]>([]);
   const [esc, setEsc] = useState<ActiveEscalation | null>(null);
   const [tel, setTel] = useState<Tel>(null);
@@ -47,12 +52,18 @@ export function useControlRoom(epoch = 0) {
 
   useEffect(() => {
     setState(null); setLoaded(false); setEvents([]); setEsc(null); setTel(null);
+    connRef.current = "offline"; setConnRaw("offline"); setConnSince(Date.now());
     seen.current = new Set(); pending.current = [];
     void load();
     const poll = setInterval(load, 10000);
     const es = new EventSource("/api/events");
     es.onopen = () => setConn("live");
-    es.onerror = () => setConn("reconnecting");
+    // The factory's own `error` events arrive as SSE messages named "error", which EventSource
+    // also hands to onerror. Those carry data; a real connection failure does not.
+    es.onerror = (e) => {
+      if ((e as MessageEvent).data !== undefined) return;
+      setConn(es.readyState === EventSource.CLOSED ? "offline" : "reconnecting");
+    };
     const schedule = () => { if (!timer.current) timer.current = setTimeout(() => { timer.current = null; void load(); }, 400); };
     // The replay arrives as a burst of events; batch them into one render.
     const flush = () => {
@@ -86,10 +97,10 @@ export function useControlRoom(epoch = 0) {
       if (flushTimer.current) clearTimeout(flushTimer.current);
       timer.current = null; flushTimer.current = null;
     };
-  }, [load, showEscalation, epoch]);
+  }, [load, showEscalation, epoch, setConn]);
 
   const answer = useCallback(async (text: string) => { if (escRef.current) await postAnswer(escRef.current.id, text); }, []);
-  return { state, stateAt, loaded, conn, events, esc, tel, answer, reload: load };
+  return { state, stateAt, loaded, conn, connSince, events, esc, tel, answer, reload: load };
 }
 export type ControlRoom = ReturnType<typeof useControlRoom>;
 

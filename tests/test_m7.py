@@ -78,6 +78,18 @@ async def test_state_reports_deadline_budget_telemetry_and_open_escalations(tmp_
     assert res.response == "postgres" and not res.auto_resolved
 
 
+async def test_state_reports_the_last_test_run_or_none(tmp_path):
+    from backend.models import Event
+    ctx = build_context(make_settings(), tmp_path / ".factory")
+    async with client_for(ctx) as c:
+        assert (await c.get("/api/state")).json()["tests_last_run"] is None
+        await ctx.store.emit(Event(type="test_run", data={"stage": "VERIFY", "task": "T-01", "n_passed": 3}))
+        await ctx.store.emit(Event(type="test_run", data={"stage": "GATE", "n_passed": 5, "n_failed": 1}))
+        await ctx.store.emit(Event(type="commit", data={"sha": "abc1234"}))
+        last = (await c.get("/api/state")).json()["tests_last_run"]
+    assert last["stage"] == "GATE" and last["n_passed"] == 5 and last["n_failed"] == 1 and last["ts"]
+
+
 async def test_answering_an_unknown_escalation_is_404(tmp_path):
     s = make_settings()
     ctx = build_context(s, tmp_path / ".factory")

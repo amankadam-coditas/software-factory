@@ -53,6 +53,32 @@ def _task_events(path: Path, task_id: str) -> list[dict[str, Any]]:
     return out[-TASK_EVENTS_MAX:]
 
 
+LAST_EVENT_WINDOW = 512 * 1024
+
+
+def _last_event(path: Path, type_: str) -> dict[str, Any] | None:
+    """The newest event of `type_` in the last LAST_EVENT_WINDOW bytes of events.jsonl."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - LAST_EVENT_WINDOW))
+            tail = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    needle = f'"type":"{type_}"'
+    for line in reversed(tail.splitlines()):
+        if needle not in line.replace(" ", ""):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if ev.get("type") == type_:
+            return ev
+    return None
+
+
 async def _git_out(repo: Path, *args: str) -> tuple[int, str]:
     proc = await asyncio.create_subprocess_exec(
         "git", "-C", str(repo), *args,
@@ -234,6 +260,9 @@ def create_app(ctx: AppContext) -> FastAPI:
         data["repo_bound"] = ctx.repo is not None
         data["harness"] = _harness_info(s, ctx.extras.get("runner"))
         data["defaults"] = {"dark": s.DARK_FACTORY_MODE}
+        # Lets the UI tell "no tests ran yet" (or "no runnable tests") from a real 0.
+        last = await asyncio.to_thread(_last_event, ctx.store.events_path, "test_run")
+        data["tests_last_run"] = None if last is None else {"ts": last.get("ts"), **(last.get("data") or {})}
         return data
 
     def registry() -> ProjectRegistry:

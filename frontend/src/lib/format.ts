@@ -12,3 +12,11 @@ export const phaseTone = (p: string): Tone => (p === "LOCKDOWN" ? "bad" : p === 
 export const taskTone = (s: string): Tone =>
   s === "DONE" ? "ok" : s === "SKIPPED" || s === "NEEDS_REPLAN" ? "warn" : s === "RUNNING" || s === "VERIFYING" ? "info" : s === "FAILED" ? "bad" : "neutral";
 export const sentence = (s: string) => { const t = s.replace(/_/g, " ").toLowerCase(); return t.charAt(0).toUpperCase() + t.slice(1); };
+
+/** "12s ago", "4m ago", "3h ago", "2d ago" for a timestamp (ISO string or epoch ms). */
+export function ago(ts: string | number, now = Date.now()): string {
+  const t = typeof ts === "number" ? ts : Date.parse(ts);
+  const s = Math.max(0, Math.round((now - t) / 1000));
+  return s < 5 ? "just now" : s < 60 ? `${s}s ago` : s < 3600 ? `${Math.floor(s / 60)}m ago` : s < 86400 ? `${Math.floor(s / 3600)}h ago` : `${Math.floor(s / 86400)}d ago`;
+}
+export const usd = (n: number, dp = 2) => "$" + n.toFixed(dp);

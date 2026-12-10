@@ -1,3 +1,4 @@
+import { Sha } from "@/lib/remote";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Activity, CloudCheck, CloudOff, FileDiff, Loader2, RotateCcw, TriangleAlert } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -134,7 +135,7 @@ function Details({ t, failedCheck, allTasks, onOpenTask }: { t: Task; failedChec
         <Field label="Commit">
           {t.commit_sha ? (
             <span className="inline-flex items-center gap-1.5 font-mono text-caption">
-              {t.commit_sha.slice(0, 10)}
+              <Sha sha={t.commit_sha} len={10} pushed={!!t.pushed} />
               {t.pushed ? <span className="inline-flex items-center gap-1 font-sans text-success"><CloudCheck className="size-3.5" />Pushed</span>
                 : <span className="inline-flex items-center gap-1 font-sans text-muted-foreground"><CloudOff className="size-3.5" />Not pushed</span>}
             </span>
@@ -177,7 +178,7 @@ function Changes({ detail, legacy, t }: { detail: TaskDetailDto | null; legacy: 
   return (
     <div className="flex flex-col">
       <div className="flex flex-col gap-1 px-4 py-3">
-        <span className="text-label font-medium">{detail.diff_kind === "commit" ? `Commit ${t.commit_sha?.slice(0, 7)}` : "Work in progress, not committed yet"}</span>
+        <span className="text-label font-medium">{detail.diff_kind === "commit" && t.commit_sha ? <>Commit <Sha sha={t.commit_sha} pushed={!!t.pushed} /></> : "Work in progress, not committed yet"}</span>
         <ul className="flex flex-col gap-0.5">
           {files.map((f) => (
             <li key={f.file} className="flex items-center gap-2 font-mono text-caption">

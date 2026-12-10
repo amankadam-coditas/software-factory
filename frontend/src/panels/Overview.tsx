@@ -3,8 +3,9 @@ import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
-import { phaseTone, sentence, stageTone } from "@/lib/format";
-import type { useControlRoom } from "@/lib/useControlRoom";
+import { ago, phaseTone, sentence, stageTone, usd } from "@/lib/format";
+import { useNow, type useControlRoom } from "@/lib/useControlRoom";
+import type { RunStateDto } from "@/lib/types";
 import { TasksCard } from "./TasksCard";
 import { RunProgress } from "./RunProgress";
 import type { RunControlsApi } from "./RunControls";
@@ -29,22 +30,50 @@ function Stat({ label, value, tone }: { label: string; value: React.ReactNode; t
   );
 }
 
+const NO_RUNNER = /no runnable test command/i;
+
+/** Plain-language "when did tests last run" line, and whether there is anything to count. */
+function testsInfo(st: RunStateDto | null, now: number) {
+  const last = st?.tests_last_run;
+  if (!last) return { ran: false, counted: false, line: "No test suite has run yet." };
+  const where = `${sentence(last.stage || "run")}${last.task ? ` (${last.task})` : ""}`;
+  const when = last.ts ? ago(last.ts, now) : "";
+  const noRunner = (last.reasons ?? []).some((r) => NO_RUNNER.test(r)) && !last.n_passed && !last.n_failed;
+  if (noRunner) return { ran: true, counted: false, line: `No runnable test command: only static checks ran · ${where} ${when}` };
+  return { ran: true, counted: true, line: `Last ran ${when} at ${where}: ${last.passed === false ? "failed" : "passed"}` };
+}
+
 export function Overview({ cr, ctl, onView, onOpenTask }: { cr: ReturnType<typeof useControlRoom>; ctl: RunControlsApi; onView: (v: View) => void; onOpenTask: (id: string) => void }) {
+  const now = useNow();
   const st = cr.state, l = st?.ledger ?? {}, b = st?.budget ?? {}, loaded = cr.loaded;
   const stage = st?.stage || "IDLE", phase = st?.deadline?.phase || "NORMAL";
-  const max = b.max_usd || 0, cost = l.cost_usd || 0;
+  const max = b.max_usd || 0, cost = l.cost_usd || 0, reserve = b.reserve_usd || 0;
   const pct = max > 0 ? Math.min(100, (cost / max) * 100) : 0;
-  const reservePct = max > 0 ? Math.max(0, ((max - (b.reserve_usd || 0)) / max) * 100) : 100;
+  const reserveAt = Math.max(0, max - reserve);
+  const reservePct = max > 0 ? (reserveAt / max) * 100 : 100;
+  const barTone = max > 0 && cost >= max ? "bg-destructive" : max > 0 && cost >= reserveAt ? "bg-warning" : "bg-chart-1";
+  const startedMs = st?.started_at ? Date.parse(st.started_at) : NaN;
+  const hours = (now - startedMs) / 3.6e6;
+  const burn = st?.running && hours > 1 / 60 ? cost / hours : null;
   const reg = st?.tests_regressions || 0;
+  const tests = testsInfo(st, now);
+  const num = (n: number | undefined, show = tests.counted) => (show ? n || 0 : "—");
+  const tasks = st?.tasks ?? [];
+  const done = tasks.filter((t) => t.status === "DONE").length;
+  const current = st?.current_task_id ? tasks.find((t) => t.id === st.current_task_id) : undefined;
   return (
     <>
       <RunProgress cr={cr} ctl={ctl} onOpenTask={onOpenTask} onOpenLog={() => onView("log")} />
       <Card className="grid grid-cols-2 gap-px bg-border lg:grid-cols-5 [&>*:last-child]:col-span-2 lg:[&>*:last-child]:col-span-1">
         <Kpi label="Stage" loaded={loaded}><Badge tone={stageTone(stage)} dot className="h-6 px-2.5 text-label">{sentence(stage)}</Badge></Kpi>
         <Kpi label="Deadline phase" loaded={loaded}><Badge tone={phaseTone(phase)} dot className="h-6 px-2.5 text-label">{sentence(phase)}</Badge></Kpi>
-        <Kpi label="Interventions" loaded={loaded}>{st?.human_interventions || 0}</Kpi>
-        <Kpi label="Cost" loaded={loaded}>${cost.toFixed(2)}</Kpi>
-        <Kpi label="Regressions" loaded={loaded} tone={reg > 0 ? "bad" : undefined}>{reg}</Kpi>
+        <Kpi label={current ? `Tasks · on ${current.id}` : "Tasks done"} loaded={loaded}>
+          {tasks.length ? <>{done}<span className="text-title font-normal text-muted-foreground">&nbsp;/ {tasks.length}</span></> : "—"}
+        </Kpi>
+        <Kpi label="Budget used" loaded={loaded} tone={max > 0 && cost >= max ? "bad" : undefined}>
+          {max > 0 ? <span title={`${usd(cost, 4)} of ${usd(max)}`}>{Math.round(pct)}%</span> : usd(cost)}
+        </Kpi>
+        <Kpi label="Regressions" loaded={loaded} tone={reg > 0 ? "bad" : undefined}>{num(reg, tests.ran)}</Kpi>
       </Card>
 
       <TasksCard tasks={st?.tasks} loaded={loaded} limit={8} onOpen={onOpenTask} />
@@ -53,30 +82,38 @@ export function Overview({ cr, ctl, onView, onOpenTask }: { cr: ReturnType<typeo
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
           <CardHeader title="Tests" />
-          <CardContent className="grid grid-cols-2 gap-4 sm:grid-cols-3">
-            <Stat label="Baseline passed" value={st?.tests_baseline_passed || 0} />
-            <Stat label="Current passed" value={st?.tests_current_passed || 0} />
-            <Stat label="Current failed" value={st?.tests_current_failed || 0} tone={(st?.tests_current_failed || 0) > 0 ? "bad" : undefined} />
-            <Stat label="Regressions" value={reg} tone={reg > 0 ? "bad" : undefined} />
-            <Stat label="QA tests added" value={st?.qa_tests_added || 0} />
+          <CardContent className="flex flex-col gap-4">
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
+              <Stat label="Baseline passed" value={num(st?.tests_baseline_passed, tests.ran && (tests.counted || !!st?.tests_baseline_passed))} />
+              <Stat label="Current passed" value={num(st?.tests_current_passed)} />
+              <Stat label="Current failed" value={num(st?.tests_current_failed)} tone={(st?.tests_current_failed || 0) > 0 ? "bad" : undefined} />
+              <Stat label="Regressions" value={num(reg, tests.ran)} tone={reg > 0 ? "bad" : undefined} />
+              <Stat label="QA tests added" value={num(st?.qa_tests_added, tests.ran)} />
+            </div>
+            <p className="text-caption text-muted-foreground">{tests.line}</p>
           </CardContent>
         </Card>
         <Card>
           <CardHeader title="Spend" />
           <CardContent className="flex flex-col gap-4">
-            <div className="grid grid-cols-2 gap-4 xl:grid-cols-4">
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
+              <Stat label="Cost" value={usd(cost, 4)} />
               <Stat label="Tokens" value={<span title={(l.total_tokens || 0).toLocaleString()}>{Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 }).format(l.total_tokens || 0)}</span>} />
-              <Stat label="Cost" value={`$${cost.toFixed(4)}`} />
               <Stat label="LLM calls" value={l.calls || 0} />
               <Stat label="Failovers" value={l.failovers || 0} />
+              <Stat label="Operator interventions" value={st?.human_interventions || 0} />
+              <Stat label="Burn rate" value={burn != null ? `${usd(burn)}/h` : "—"} />
             </div>
             <div>
               <div className="relative h-2 rounded-full bg-muted" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)} aria-label="Budget used">
-                <div className="absolute inset-y-0 left-0 rounded-full bg-chart-1 transition-[width] duration-300 ease-ui-out motion-reduce:transition-none" style={{ width: pct + "%" }} />
-                {max > 0 && <div className="absolute -top-0.5 -bottom-0.5 w-0.5 rounded-full bg-warning" style={{ left: reservePct + "%" }} />}
+                <div className={cn("absolute inset-y-0 left-0 rounded-full transition-[width,background-color] duration-300 ease-ui-out motion-reduce:transition-none", barTone)} style={{ width: pct + "%" }} />
+                {max > 0 && reserve > 0 && <div className="absolute -top-0.5 -bottom-0.5 w-0.5 rounded-full bg-warning" style={{ left: reservePct + "%" }} />}
               </div>
               <p className="mt-2 text-caption text-muted-foreground">
-                {max > 0 ? `Budget $${max.toFixed(2)} · change-request reserve starts at $${(max - (b.reserve_usd || 0)).toFixed(2)}` : "No budget set"}
+                {max > 0
+                  ? <>{usd(cost)} of {usd(max)} used ({Math.round(pct)}%) · <span className={cn(cost >= max && "text-destructive")}>{usd(Math.max(0, max - cost))} left</span>
+                    {reserve > 0 && <> · {cost >= reserveAt ? <span className="text-warning">into the change-request reserve</span> : `reserve for change requests starts at ${usd(reserveAt)}`}</>}</>
+                  : "No budget set"}
               </p>
             </div>
           </CardContent>

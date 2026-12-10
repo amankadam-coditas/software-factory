@@ -34,6 +34,8 @@ export type RunStateDto = {
   tasks?: Task[];
   tests_baseline_passed?: number; tests_current_passed?: number; tests_current_failed?: number;
   tests_regressions?: number; qa_tests_added?: number;
+  /** Newest test_run event: null until any suite has run. */
+  tests_last_run?: { ts?: string; stage?: string; task?: string; passed?: boolean; n_passed?: number; n_failed?: number; reasons?: string[] } | null;
   ledger?: { total_tokens?: number; cost_usd?: number; calls?: number; failovers?: number };
   budget?: { max_usd?: number; reserve_usd?: number };
   change_requests?: ChangeRequest[];

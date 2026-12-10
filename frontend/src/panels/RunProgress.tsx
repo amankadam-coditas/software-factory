@@ -4,7 +4,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader } from "@/components/ui/card";
 import { cn } from "@/lib/cn";
-import { fmtSecs, sentence } from "@/lib/format";
+import { ago, fmtSecs, sentence } from "@/lib/format";
 import type { FactoryEvent } from "@/lib/events";
 import { useNow, type ControlRoom } from "@/lib/useControlRoom";
 import { EventRow } from "./EventList";
@@ -34,10 +34,6 @@ export function pipeline(stage: string, events: FactoryEvent[]): { idx: number; 
   return { idx: -1, status: "todo" };
 }
 
-function ago(ts: string, now: number) {
-  const s = Math.max(0, Math.round((now - Date.parse(ts)) / 1000));
-  return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.floor(s / 60)}m ago` : `${Math.floor(s / 3600)}h ago`;
-}
 
 export function RunProgress({ cr, ctl, onOpenTask, onOpenLog }: { cr: ControlRoom; ctl: RunControlsApi; onOpenTask: (id: string) => void; onOpenLog: () => void }) {
   const now = useNow();

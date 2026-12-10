@@ -1,3 +1,4 @@
+import { Sha } from "@/lib/remote";
 import { CloudCheck, CloudOff, ListChecks, RotateCcw } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardHeader } from "@/components/ui/card";
@@ -23,9 +24,9 @@ export function TasksCard({ tasks, loaded, limit, onOpen }: { tasks?: Task[]; lo
       ) : (
         <ul className="py-1">
           {rows.map((t) => (
-            <li key={t.id}>
+            <li key={t.id} className="flex h-9 min-w-0 items-center gap-2 pr-4 transition-[background-color] duration-150 ease-ui-out hover:bg-surface-hover has-[button:focus-visible]:bg-surface-hover">
               <button type="button" onClick={() => onOpen?.(t.id)} disabled={!onOpen} aria-label={`Open ${t.id}: ${t.title}`}
-                className="flex h-9 w-full min-w-0 cursor-pointer items-center gap-2 px-4 text-left text-body outline-none transition-[background-color] duration-150 ease-ui-out hover:bg-surface-hover focus-visible:bg-surface-hover focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset disabled:cursor-default">
+                className="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-2 pl-4 text-left text-body outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset disabled:cursor-default">
               <span className="w-12 shrink-0 font-mono text-caption tabular-nums text-muted-foreground">{t.id}</span>
               <Tip label={sentence(t.status)}><span className="inline-flex" aria-label={sentence(t.status)}><TaskStatusIcon status={t.status} /></span></Tip>
               <span className="min-w-0 flex-1 truncate" title={t.title}>{t.title}</span>
@@ -36,15 +37,15 @@ export function TasksCard({ tasks, loaded, limit, onOpen }: { tasks?: Task[]; lo
                   <span className="inline-flex shrink-0 items-center gap-0.5 text-caption tabular-nums text-muted-foreground"><RotateCcw className="size-3" />{t.retries}</span>
                 </Tip>
               )}
-              <span className="hidden w-[8ch] shrink-0 text-right font-mono text-caption text-muted-foreground sm:inline">
-                {t.commit_sha ? t.commit_sha.slice(0, 7) : <span className="text-faint-foreground">—</span>}
+              </button>
+              <span className="hidden w-[10ch] shrink-0 text-right font-mono text-caption text-muted-foreground sm:inline">
+                {t.commit_sha ? <Sha sha={t.commit_sha} pushed={!!t.pushed} /> : <span className="text-faint-foreground">—</span>}
               </span>
               <Tip label={t.pushed ? "Pushed" : "Not pushed"}>
                 <span className="inline-flex shrink-0" aria-label={t.pushed ? "Pushed" : "Not pushed"}>
                   {t.pushed ? <CloudCheck className="size-4 text-success" /> : <CloudOff className="size-4 text-faint-foreground" />}
                 </span>
               </Tip>
-              </button>
             </li>
           ))}
         </ul>
