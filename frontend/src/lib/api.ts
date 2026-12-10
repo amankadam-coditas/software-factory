@@ -1,0 +1,34 @@
+// The only routes the server offers: /api/state, /api/events, /api/run, /api/change-request,
+// /api/escalations/:id/answer, /api/artifacts/:name, /api/diff.
+export async function api(path: string, opts?: RequestInit): Promise<Response> {
+  const r = await fetch(path, opts);
+  if (!r.ok) {
+    let detail = r.statusText;
+    try { detail = (await r.json()).detail || detail; } catch { /* not json */ }
+    throw new Error(detail);
+  }
+  return r;
+}
+const post = (path: string, body: unknown) =>
+  api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
+export const startRun = (feature: string, repo: string | null) => post("/api/run", { feature, repo });
+export const sendChangeRequest = (text: string) => post("/api/change-request", { text, operator_relayed: true });
+export const answerEscalation = (id: string, response: string) =>
+  post(`/api/escalations/${encodeURIComponent(id)}/answer`, { response });
+export const fetchArtifact = async (name: string) =>
+  (await api(name === "@diff" ? "/api/diff" : "/api/artifacts/" + name)).text();
+
+// Projects: the repos the control room can switch between (run state stays in each repo's .factory/).
+import type { PreflightDto, ProjectsDto } from "./types";
+export const listProjects = async (): Promise<ProjectsDto> => (await api("/api/projects")).json();
+export const addProject = async (path: string) => (await post("/api/projects", { path })).json();
+export const removeProject = (id: string) => api(`/api/projects/${id}`, { method: "DELETE" });
+export const selectProject = (id: string) => post(`/api/projects/${id}/select`, {});
+export const runPreflight = async (projectId?: string): Promise<PreflightDto> =>
+  (await post("/api/preflight", { project_id: projectId ?? null })).json();
+import type { FsListing } from "./types";
+export const browseFolder = async (path?: string): Promise<FsListing> =>
+  (await api("/api/fs" + (path != null ? "?path=" + encodeURIComponent(path) : ""))).json();
+export const cloneProject = async (url: string, parent?: string): Promise<{ id: string; path: string; cloned: boolean }> =>
+  (await post("/api/projects/clone", { url, parent: parent || null })).json();

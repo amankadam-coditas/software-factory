@@ -5,3 +5,4 @@ __pycache__/
 .pytest_cache/
 .factory/
 node_modules/
+projects.json

@@ -68,7 +68,10 @@ def _cmd_serve(args) -> int:
     if repo is not None and not (repo / ".git").exists():
         print(f"{repo} is not a git repository", file=sys.stderr)
         return 2
-    ctx = build_context(get_settings(), (repo or Path.cwd()) / ".factory", repo=repo)
+    ctx = build_context(get_settings(), (repo or Path.cwd()) / ".factory", repo=repo,
+                        projects_file=Path(__file__).resolve().parent / "projects.json")
+    if repo is not None:
+        ctx.extras["projects"].add(repo)
     print(f"ForgeLine serving on http://127.0.0.1:{ctx.settings.PROXY_PORT}"
           + ("" if repo else "  (start a run from the control room, or bind with --repo)"))
     try:

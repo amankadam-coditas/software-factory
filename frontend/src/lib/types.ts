@@ -1,0 +1,32 @@
+export type Task = {
+  id: string; title: string; origin?: string; status: string; retries: number;
+  commit_sha?: string | null; pushed?: boolean;
+};
+export type ChangeRequest = { id: string; text: string; failed?: boolean; absorbed?: boolean; planned?: boolean };
+export type Escalation = { id: string; question: string; proposed_default: string; raised_at?: string; timeout_s?: number };
+export type Telemetry = { configured?: boolean; last_sent_at?: string | null; last_status?: number | null };
+export type RunStateDto = {
+  stage?: string; running?: boolean; error?: string | null; repo?: string | null; repo_bound?: boolean;
+  deadline?: { phase?: string; seconds_to_freeze?: number | null };
+  human_interventions?: number;
+  telemetry?: Telemetry;
+  tasks?: Task[];
+  tests_baseline_passed?: number; tests_current_passed?: number; tests_current_failed?: number;
+  tests_regressions?: number; qa_tests_added?: number;
+  ledger?: { total_tokens?: number; cost_usd?: number; calls?: number; failovers?: number };
+  budget?: { max_usd?: number; reserve_usd?: number };
+  change_requests?: ChangeRequest[];
+  escalations?: Escalation[];
+  escalation_timeout_s?: number;
+};
+export type LogEntry = { id: number; ts: string; kind: "llm" | "agent" | "error"; text: string };
+export type Tone = "neutral" | "ok" | "warn" | "bad" | "info";
+export type Project = {
+  id: string; name: string; path: string; exists: boolean; remote: string; branch: string;
+  last_stage: string | null; active: boolean;
+};
+export type ProjectsDto = { active: string | null; running: boolean; projects: Project[] };
+export type PreflightCheck = { name: string; ok: boolean; detail: string };
+export type PreflightDto = { repo: string; ok: boolean; checks: PreflightCheck[] };
+export type FsEntry = { name: string; path: string; is_git: boolean };
+export type FsListing = { path: string; parent: string | null; is_git: boolean; entries: FsEntry[] };

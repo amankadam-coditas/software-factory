@@ -3,19 +3,23 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 
 from pydantic import BaseModel
 
 from .adapters.change_request import ChangeRequestQueue
 from .config import Settings
 from .models import Event, utcnow
+from .projects import (ProjectRegistry, describe, list_dir, project_id, repo_name_from_url,
+                       valid_clone_url)
 from .proxy.ledger import Ledger
 from .proxy.llm_proxy import KeyRegistry, ProxyService, build_router
 from .state_store import StateStore
@@ -33,6 +37,19 @@ class AnswerIn(BaseModel):
 class ChangeRequestIn(BaseModel):
     text: str
     operator_relayed: bool = True
+
+
+class ProjectIn(BaseModel):
+    path: str
+
+
+class CloneIn(BaseModel):
+    url: str
+    parent: str | None = None      # folder to clone into; defaults to ~/forgeline-projects
+
+
+class PreflightIn(BaseModel):
+    project_id: str | None = None
 
 
 class RunIn(BaseModel):
@@ -53,7 +70,8 @@ class AppContext:
     extras: dict[str, Any] = field(default_factory=dict)   # orchestrator, git, crs ...
 
 
-def build_context(settings: Settings, factory_dir: Path, repo: Path | None = None) -> AppContext:
+def build_context(settings: Settings, factory_dir: Path, repo: Path | None = None,
+                  projects_file: Path | None = None) -> AppContext:
     factory_dir = Path(factory_dir)
     factory_dir.mkdir(parents=True, exist_ok=True)
     store = StateStore(factory_dir)
@@ -61,7 +79,8 @@ def build_context(settings: Settings, factory_dir: Path, repo: Path | None = Non
     proxy = ProxyService(settings, ledger, KeyRegistry(), emit=store.emit_nowait)
     crs = ChangeRequestQueue(factory_dir, emit=store.emit_nowait, poll_url=settings.CR_POLL_URL)
     return AppContext(settings=settings, factory_dir=factory_dir, store=store, ledger=ledger,
-                      proxy=proxy, repo=repo, extras={"crs": crs})
+                      proxy=proxy, repo=repo,
+                      extras={"crs": crs, "projects": ProjectRegistry(projects_file)})
 
 
 def bind_repo(ctx: AppContext, repo: Path) -> None:
@@ -76,6 +95,16 @@ def bind_repo(ctx: AppContext, repo: Path) -> None:
     ctx.proxy.emit = ctx.store.emit_nowait
     ctx.extras["crs"] = ChangeRequestQueue(factory_dir, emit=ctx.store.emit_nowait,
                                            poll_url=ctx.settings.CR_POLL_URL)
+
+
+_RUN_EXTRAS = ("git", "orchestrator", "runner", "governor", "escalations", "telemetry", "run_task")
+
+
+def switch_repo(ctx: AppContext, repo: Path) -> None:
+    """Make `repo` the active project. Only valid while no run is active."""
+    bind_repo(ctx, repo)
+    for k in _RUN_EXTRAS:
+        ctx.extras.pop(k, None)
 
 
 def run_active(ctx: AppContext) -> bool:
@@ -128,6 +157,108 @@ def create_app(ctx: AppContext) -> FastAPI:
         data["running"] = run_active(ctx)
         data["repo_bound"] = ctx.repo is not None
         return data
+
+    def registry() -> ProjectRegistry:
+        return ctx.extras["projects"]
+
+    async def _list_projects() -> dict[str, Any]:
+        active = str(Path(ctx.repo).resolve()) if ctx.repo is not None else None
+        items = await asyncio.gather(*(asyncio.to_thread(describe, p, ctx.settings.GIT_REMOTE)
+                                       for p in registry().list()))
+        for i in items:
+            i["active"] = i["path"] == active
+        return {"active": active, "running": run_active(ctx), "projects": items}
+
+    @app.get("/api/projects")
+    async def list_projects() -> Any:
+        return await _list_projects()
+
+    @app.post("/api/projects", status_code=201)
+    async def add_project(body: ProjectIn) -> Any:
+        repo = Path(body.path.strip().strip('"')).expanduser()
+        if not repo.is_dir():
+            raise HTTPException(422, f"{repo} is not a folder")
+        if not (repo / ".git").exists():
+            raise HTTPException(422, f"{repo} is not a git repository")
+        p = registry().add(repo)
+        return {"id": p.id, "name": p.name, "path": p.path}
+
+    @app.get("/api/fs")
+    async def browse(path: str | None = None) -> Any:
+        try:
+            return await asyncio.to_thread(list_dir, path)
+        except (NotADirectoryError, FileNotFoundError, OSError):
+            raise HTTPException(404, f"{path} is not a folder")
+
+    @app.post("/api/projects/clone", status_code=201)
+    async def clone_project(body: CloneIn) -> Any:
+        url = body.url.strip()
+        if not valid_clone_url(url):
+            raise HTTPException(422, "enter a git URL (https://, ssh://, git@host:path or file://)")
+        parent = Path(body.parent).expanduser() if body.parent else Path.home() / "forgeline-projects"
+        dest = parent / repo_name_from_url(url)
+        if (dest / ".git").exists():
+            p = registry().add(dest)            # already cloned: just register it
+            return {"id": p.id, "name": p.name, "path": p.path, "cloned": False}
+        if dest.exists() and any(dest.iterdir()):
+            raise HTTPException(409, f"{dest} already exists and is not a git repository")
+        parent.mkdir(parents=True, exist_ok=True)
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}     # never hang on a credential prompt
+        proc = await asyncio.create_subprocess_exec(
+            "git", "clone", "--", url, str(dest), env=env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=300)
+        except asyncio.TimeoutError:
+            proc.kill()
+            raise HTTPException(504, "git clone timed out after 5 minutes")
+        if proc.returncode != 0:
+            raise HTTPException(422, "git clone failed: " + out.decode(errors="replace").strip()[-400:])
+        p = registry().add(dest)
+        return {"id": p.id, "name": p.name, "path": p.path, "cloned": True}
+
+    @app.delete("/api/projects/{pid}")
+    async def remove_project(pid: str) -> Any:
+        p = registry().get(pid)
+        if p is None:
+            raise HTTPException(404, "no such project")
+        if ctx.repo is not None and project_id(Path(ctx.repo).resolve()) == pid and run_active(ctx):
+            raise HTTPException(409, "a run is active in this project")
+        registry().remove(pid)
+        return {"ok": True}
+
+    @app.post("/api/projects/{pid}/select")
+    async def select_project(pid: str) -> Any:
+        p = registry().get(pid)
+        if p is None:
+            raise HTTPException(404, "no such project")
+        if run_active(ctx):
+            raise HTTPException(409, "a run is active; wait for it to finish before switching project")
+        repo = Path(p.path)
+        if not (repo / ".git").exists():
+            raise HTTPException(422, f"{repo} is no longer a git repository")
+        if ctx.repo is None or Path(ctx.repo).resolve() != repo.resolve():
+            switch_repo(ctx, repo)
+        return {"active": str(repo.resolve())}
+
+    @app.post("/api/preflight")
+    async def run_preflight_checks(body: PreflightIn | None = None) -> Any:
+        from . import preflight
+
+        pid = body.project_id if body else None
+        if pid:
+            p = registry().get(pid)
+            if p is None:
+                raise HTTPException(404, "no such project")
+            repo = Path(p.path)
+        elif ctx.repo is not None:
+            repo = Path(ctx.repo)
+        else:
+            raise HTTPException(422, "select a project first")
+        if not (repo / ".git").exists():
+            raise HTTPException(422, f"{repo} is not a git repository")
+        checks = await preflight.run_preflight(ctx.settings, repo)
+        return {"repo": str(repo.resolve()), "ok": all(c.ok for c in checks), "checks": [c.__dict__ for c in checks]}
 
     @app.get("/api/events")
     async def events() -> StreamingResponse:
@@ -223,6 +354,7 @@ def create_app(ctx: AppContext) -> FastAPI:
                 raise HTTPException(409, "an unfinished run exists; use `run_factory.py resume`")
         if ctx.repo is None:
             bind_repo(ctx, repo)
+        registry().add(repo)
         if body.dark is not None:
             ctx.settings.DARK_FACTORY_MODE = body.dark
         orch = build_orchestrator(ctx, listen=body.listen)
@@ -239,11 +371,19 @@ def create_app(ctx: AppContext) -> FastAPI:
         ctx.extras["run_task"] = asyncio.create_task(_go())
         return {"started": True, "repo": str(repo)}
 
+    dist = ROOT / "frontend" / "dist"
+    if (dist / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=dist / "assets"), name="ui-assets")
+
     @app.get("/")
     async def index() -> Any:
-        page = ROOT / "frontend" / "index.html"
+        page = dist / "index.html"
         if page.exists():
             return FileResponse(page)
-        return PlainTextResponse("ForgeLine is running. The control room UI arrives in M7.")
+        return HTMLResponse(
+            "<!DOCTYPE html><html><head><title>ForgeLine control room</title></head><body "
+            "style=\"font-family:system-ui;padding:2rem\"><h1>ForgeLine control room</h1>"
+            "<p>The UI is not built yet. Run <code>npm install &amp;&amp; npm run build</code> "
+            "in <code>frontend/</code>.</p></body></html>")
 
     return app

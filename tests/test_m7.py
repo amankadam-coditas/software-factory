@@ -27,16 +27,15 @@ async def test_index_serves_the_control_room(tmp_path):
     async with client_for(ctx) as c:
         r = await c.get("/")
     assert r.status_code == 200 and "ForgeLine control room" in r.text
-    # the UI talks to exactly the routes the server offers
+
+
+def test_ui_source_uses_exactly_the_routes_the_server_offers():
+    src = "".join(p.read_text(encoding="utf-8") for p in (ROOT / "frontend" / "src").rglob("*.ts*"))
     for route in ("/api/events", "/api/state", "/api/change-request", "/api/run", "/api/diff",
                   "/api/artifacts/", "/api/escalations/"):
-        assert route in r.text
-
-
-def test_ui_is_a_single_dependency_free_file():
-    html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
-    assert "<script src=" not in html and "<link rel=\"stylesheet\"" not in html
-    assert "innerHTML" not in html          # model and repo text is only ever set as text
+        assert route in src
+    # model and repo text is only ever rendered as text
+    assert "dangerouslySetInnerHTML" not in src and "innerHTML" not in src
 
 
 # ---- state ------------------------------------------------------------------------------------
@@ -241,3 +240,104 @@ def test_cli_preflight_rejects_a_non_repo(tmp_path, capsys):
 
 def test_serve_rejects_a_non_repo(tmp_path):
     assert run_factory.main(["serve", "--repo", str(tmp_path)]) == 2
+
+
+# ---- projects + preflight ---------------------------------------------------------------------
+async def test_projects_can_be_added_listed_switched_and_removed(tmp_path):
+    a, _ = make_fixture_repo(tmp_path / "a", "py_app")
+    b, _ = make_fixture_repo(tmp_path / "b", "py_app")
+    reg_file = tmp_path / "projects.json"
+    ctx = build_context(make_settings(), tmp_path / "scratch" / ".factory", projects_file=reg_file)
+    async with client_for(ctx) as c:
+        assert (await c.post("/api/projects", json={"path": str(tmp_path)})).status_code == 422   # not a repo
+        assert (await c.post("/api/projects", json={"path": str(tmp_path / "nope")})).status_code == 422
+        pa = (await c.post("/api/projects", json={"path": str(a)})).json()
+        pb = (await c.post("/api/projects", json={"path": str(b)})).json()
+        listing = (await c.get("/api/projects")).json()
+        assert listing["active"] is None and {p["id"] for p in listing["projects"]} == {pa["id"], pb["id"]}
+        assert all(p["exists"] and p["branch"] for p in listing["projects"])
+
+        assert (await c.post(f"/api/projects/{pa['id']}/select")).status_code == 200
+        assert ctx.repo == a.resolve() and ctx.factory_dir == a.resolve() / ".factory"
+        assert (await c.post(f"/api/projects/{pb['id']}/select")).status_code == 200
+        assert ctx.repo == b.resolve()
+        listing = (await c.get("/api/projects")).json()
+        assert [p["id"] for p in listing["projects"] if p["active"]] == [pb["id"]]
+        assert (await c.get("/api/state")).json()["repo_bound"] is True
+
+        assert (await c.post("/api/projects/zzz/select")).status_code == 404
+        assert (await c.delete(f"/api/projects/{pa['id']}")).status_code == 200
+        assert (await c.delete(f"/api/projects/{pa['id']}")).status_code == 404
+    # the list survives a restart
+    again = build_context(make_settings(), tmp_path / "s2" / ".factory", projects_file=reg_file)
+    assert [p.id for p in again.extras["projects"].list()] == [pb["id"]]
+
+
+async def test_switching_project_is_refused_while_a_run_is_active(tmp_path):
+    a, _ = make_fixture_repo(tmp_path / "a", "py_app")
+    b, _ = make_fixture_repo(tmp_path / "b", "py_app")
+    ctx = build_context(make_settings(), a / ".factory", repo=a)
+    pb = ctx.extras["projects"].add(b)
+    ctx.extras["run_owner"] = "cli"
+    async with client_for(ctx) as c:
+        r = await c.post(f"/api/projects/{pb.id}/select")
+    assert r.status_code == 409 and ctx.repo == a
+
+
+async def test_preflight_endpoint_reports_each_check(tmp_path, monkeypatch):
+    from backend import preflight
+
+    work, _ = make_fixture_repo(tmp_path, "py_app")
+    seen = {}
+
+    async def fake(s, repo, **k):
+        seen["repo"] = repo
+        return [preflight.Check("models", True, "ok"), preflight.Check("push dry-run", False, "no origin")]
+
+    monkeypatch.setattr(preflight, "run_preflight", fake)
+    ctx = build_context(make_settings(), work / ".factory")
+    p = ctx.extras["projects"].add(work)
+    async with client_for(ctx) as c:
+        assert (await c.post("/api/preflight")).status_code == 422          # nothing selected
+        r = await c.post("/api/preflight", json={"project_id": p.id})
+        assert (await c.post("/api/preflight", json={"project_id": "zzz"})).status_code == 404
+    body = r.json()
+    assert body["ok"] is False and [c["name"] for c in body["checks"]] == ["models", "push dry-run"]
+    assert seen["repo"] == work.resolve()
+
+
+async def test_browse_lists_subfolders_and_flags_git_repos(tmp_path):
+    work, _ = make_fixture_repo(tmp_path / "x", "py_app")
+    (tmp_path / "plain").mkdir()
+    (tmp_path / ".hidden").mkdir()
+    ctx = build_context(make_settings(), tmp_path / "scratch" / ".factory")
+    async with client_for(ctx) as c:
+        r = (await c.get("/api/fs", params={"path": str(tmp_path)})).json()
+        assert {e["name"]: e["is_git"] for e in r["entries"] if e["name"] != "scratch"} == {"x": False, "plain": False}
+        inner = (await c.get("/api/fs", params={"path": str(work.parent)})).json()
+        assert {e["name"]: e["is_git"] for e in inner["entries"]}[work.name] is True
+        assert inner["parent"] == str(work.parent.parent.resolve())
+        assert (await c.get("/api/fs", params={"path": str(tmp_path / "missing")})).status_code == 404
+        assert (await c.get("/api/fs")).status_code == 200          # defaults to the home folder
+
+
+async def test_clone_a_remote_url_into_a_project(tmp_path):
+    import subprocess
+
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    src, _ = make_fixture_repo(tmp_path / "src", "py_app")
+    subprocess.run(["git", "-C", str(src), "push", "-q", str(origin), "HEAD:main"], check=True)
+    ctx = build_context(make_settings(), tmp_path / "scratch" / ".factory")
+    url = origin.as_uri()
+    async with client_for(ctx) as c:
+        assert (await c.post("/api/projects/clone", json={"url": "--upload-pack=x"})).status_code == 422
+        assert (await c.post("/api/projects/clone", json={"url": "not a url"})).status_code == 422
+        r = await c.post("/api/projects/clone", json={"url": url, "parent": str(tmp_path / "ws")})
+        assert r.status_code == 201 and r.json()["cloned"] is True
+        assert (tmp_path / "ws" / "origin" / ".git").exists()
+        again = await c.post("/api/projects/clone", json={"url": url, "parent": str(tmp_path / "ws")})
+        assert again.json()["cloned"] is False and again.json()["id"] == r.json()["id"]
+        bad = await c.post("/api/projects/clone", json={"url": (tmp_path / "nope.git").as_uri(), "parent": str(tmp_path / "ws")})
+        assert bad.status_code == 422 and "clone failed" in bad.json()["detail"]
+        assert len((await c.get("/api/projects")).json()["projects"]) == 1
