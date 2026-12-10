@@ -1,0 +1,243 @@
+"""M7: control-room API routes, the static UI, and the preflight / serve CLI commands."""
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import datetime, timedelta, timezone
+
+import httpx
+import pytest
+
+import run_factory
+from backend import preflight
+from backend.app import build_context, create_app
+from backend.core.escalation import EscalationManager
+from backend.models import RunState
+from tests.conftest import ROOT, make_fixture_repo, make_settings
+
+
+def client_for(ctx) -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(ctx)),
+                             base_url="http://test")
+
+
+# ---- static UI -----------------------------------------------------------------------------
+async def test_index_serves_the_control_room(tmp_path):
+    ctx = build_context(make_settings(), tmp_path / ".factory")
+    async with client_for(ctx) as c:
+        r = await c.get("/")
+    assert r.status_code == 200 and "ForgeLine control room" in r.text
+    # the UI talks to exactly the routes the server offers
+    for route in ("/api/events", "/api/state", "/api/change-request", "/api/run", "/api/diff",
+                  "/api/artifacts/", "/api/escalations/"):
+        assert route in r.text
+
+
+def test_ui_is_a_single_dependency_free_file():
+    html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    assert "<script src=" not in html and "<link rel=\"stylesheet\"" not in html
+    assert "innerHTML" not in html          # model and repo text is only ever set as text
+
+
+# ---- state ------------------------------------------------------------------------------------
+async def test_state_reports_deadline_budget_telemetry_and_open_escalations(tmp_path):
+    freeze = datetime.now(timezone.utc) + timedelta(minutes=30)
+    s = make_settings(CODE_FREEZE_AT=freeze, TELEMETRY_URL="http://t.test/ping",
+                      MAX_RUN_BUDGET_USD=3.0, RESERVE_FOR_CR_USD=1.0, DARK_FACTORY_MODE=False,
+                      ESCALATION_TIMEOUT_SEC=30)
+    ctx = build_context(s, tmp_path / ".factory")
+    mgr = EscalationManager(s, ctx.store, ctx.factory_dir)
+    ctx.extras["escalations"] = mgr
+    waiter = asyncio.create_task(mgr.raise_("Which db?", "sqlite"))
+    await asyncio.sleep(0.05)
+    async with client_for(ctx) as c:
+        st = (await c.get("/api/state")).json()
+        assert st["stage"] == "IDLE" and st["running"] is False
+        assert 1700 < st["deadline"]["seconds_to_freeze"] <= 1800
+        assert st["budget"] == {"max_usd": 3.0, "reserve_usd": 1.0}
+        assert st["telemetry"]["configured"] is True
+        assert [e["question"] for e in st["escalations"]] == ["Which db?"]
+        r = await c.post(f"/api/escalations/{st['escalations'][0]['id']}/answer",
+                         json={"response": "postgres"})
+        assert r.status_code == 200
+    res = await waiter
+    assert res.response == "postgres" and not res.auto_resolved
+
+
+async def test_answering_an_unknown_escalation_is_404(tmp_path):
+    s = make_settings()
+    ctx = build_context(s, tmp_path / ".factory")
+    ctx.extras["escalations"] = EscalationManager(s, ctx.store, ctx.factory_dir)
+    async with client_for(ctx) as c:
+        r = await c.post("/api/escalations/nope/answer", json={"response": "x"})
+    assert r.status_code == 404
+
+
+# ---- POST /api/run ------------------------------------------------------------------------------
+class FakeOrch:
+    def __init__(self) -> None:
+        self.features: list[str] = []
+        self.gate = asyncio.Event()
+
+    async def run(self, feature: str) -> None:
+        self.features.append(feature)
+        await self.gate.wait()
+
+    async def shutdown(self) -> None:
+        self.gate.set()
+
+
+async def test_run_starts_in_the_background_and_rejects_a_second_one(tmp_path, monkeypatch):
+    work, _ = make_fixture_repo(tmp_path, "py_app")
+    fake = FakeOrch()
+    monkeypatch.setattr("backend.core.orchestrator.build_orchestrator",
+                        lambda ctx, listen=True, **k: fake)
+    ctx = build_context(make_settings(), tmp_path / "scratch" / ".factory")   # unbound server
+    async with client_for(ctx) as c:
+        assert (await c.post("/api/run", json={"feature": "  "})).status_code == 422
+        assert (await c.post("/api/run", json={"feature": "x"})).status_code == 422   # no repo
+        assert (await c.post("/api/run", json={"feature": "x", "repo": str(tmp_path)})).status_code == 422
+        r = await c.post("/api/run", json={"feature": "add multiply", "repo": str(work)})
+        assert r.status_code == 202
+        await asyncio.sleep(0.05)
+        assert fake.features == ["add multiply"]
+        assert ctx.repo == work.resolve() and ctx.factory_dir == work.resolve() / ".factory"
+        assert (await c.get("/api/state")).json()["running"] is True
+        assert (await c.post("/api/run", json={"feature": "again"})).status_code == 409
+        fake.gate.set()
+        await asyncio.sleep(0.05)
+        assert (await c.get("/api/state")).json()["running"] is False
+
+
+async def test_run_in_a_server_bound_to_another_repo_is_refused(tmp_path):
+    work, _ = make_fixture_repo(tmp_path / "a", "py_app")
+    other, _ = make_fixture_repo(tmp_path / "b", "py_app")
+    ctx = build_context(make_settings(), work / ".factory", repo=work)
+    async with client_for(ctx) as c:
+        r = await c.post("/api/run", json={"feature": "x", "repo": str(other)})
+    assert r.status_code == 409
+
+
+async def test_an_unfinished_run_must_be_resumed_not_restarted(tmp_path):
+    work, _ = make_fixture_repo(tmp_path, "py_app")
+    ctx = build_context(make_settings(), work / ".factory", repo=work)
+    ctx.store.save(RunState(run_id="r1", repo=str(work), feature="f", stage="BUILD"))
+    async with client_for(ctx) as c:
+        r = await c.post("/api/run", json={"feature": "new"})
+    assert r.status_code == 409 and "resume" in r.json()["detail"]
+
+
+async def test_change_request_route_still_queues_text(tmp_path):
+    ctx = build_context(make_settings(), tmp_path / ".factory")
+    async with client_for(ctx) as c:
+        assert (await c.post("/api/change-request", json={"text": " "})).status_code == 422
+        r = await c.post("/api/change-request", json={"text": "make it 5xx-safe"})
+    assert r.status_code == 200 and r.json()["operator_relayed"] is True
+
+
+# ---- preflight --------------------------------------------------------------------------------------
+def test_freeze_check_requires_future_and_timezone():
+    now = datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc)
+    assert not preflight.check_freeze(make_settings(), now).ok                       # unset
+    naive = make_settings(CODE_FREEZE_AT=datetime(2026, 12, 12, 12, 0))
+    assert "timezone" in preflight.check_freeze(naive, now).detail
+    past = make_settings(CODE_FREEZE_AT=now - timedelta(minutes=1))
+    assert "past" in preflight.check_freeze(past, now).detail
+    ok = make_settings(CODE_FREEZE_AT=now + timedelta(hours=2))
+    assert preflight.check_freeze(ok, now).ok
+
+
+def test_budget_check_needs_reserve_below_budget():
+    assert preflight.check_budgets(make_settings(MAX_RUN_BUDGET_USD=2, RESERVE_FOR_CR_USD=0.5)).ok
+    assert not preflight.check_budgets(make_settings(MAX_RUN_BUDGET_USD=1, RESERVE_FOR_CR_USD=1)).ok
+
+
+def test_skills_check_compiles_the_sample_pack_and_survives_a_bad_dir(tmp_path):
+    assert preflight.check_skills(ROOT / "skills" / "_sample_pack").ok
+    bad = tmp_path / "pack"
+    bad.mkdir()
+    (bad / "forgeline_rules.yaml").write_text("rules: [unclosed", encoding="utf-8")
+    res = preflight.check_skills(bad)
+    assert not res.ok or "0 rule" in res.detail      # tolerated or reported, never raised
+
+
+async def test_telemetry_check_fails_cleanly_when_unreachable():
+    assert "not set" in (await preflight.check_telemetry(make_settings())).detail
+    res = await preflight.check_telemetry(make_settings(TELEMETRY_URL="http://127.0.0.1:9/x"))
+    assert not res.ok and "unreachable" in res.detail
+
+
+async def test_telemetry_check_passes_on_2xx_and_fails_on_5xx(monkeypatch):
+    sent: list[dict] = []
+
+    class Fake(httpx.AsyncClient):
+        def __init__(self, *a, **k):
+            super().__init__(transport=httpx.MockTransport(self.handler), timeout=1)
+
+        @staticmethod
+        def handler(req: httpx.Request) -> httpx.Response:
+            sent.append({"auth": req.headers.get("authorization"), "body": json.loads(req.content)})
+            return httpx.Response(204 if req.url.path == "/ok" else 503)
+
+    monkeypatch.setattr(preflight.httpx, "AsyncClient", Fake)
+    ok = await preflight.check_telemetry(make_settings(TELEMETRY_URL="http://t.test/ok",
+                                                      TELEMETRY_API_KEY="k"))
+    bad = await preflight.check_telemetry(make_settings(TELEMETRY_URL="http://t.test/bad"))
+    assert ok.ok and not bad.ok and "503" in bad.detail
+    assert sent[0]["auth"] == "Bearer k" and sent[0]["body"]["preflight"] is True
+
+
+async def test_push_dry_run_passes_then_fails_without_a_remote(tmp_path):
+    work, _ = make_fixture_repo(tmp_path, "py_app")
+    assert (await preflight.check_push(make_settings(), work)).ok
+    res = await preflight.check_push(make_settings(GIT_REMOTE="nowhere"), work)
+    assert not res.ok and res.detail
+
+
+async def test_a_crashing_check_becomes_a_failed_check():
+    async def boom():
+        raise RuntimeError("kaput")
+
+    res = await preflight._guard("x", boom)
+    assert not res.ok and "kaput" in res.detail
+
+
+def test_cli_preflight_exits_non_zero_when_telemetry_is_unreachable(tmp_path, monkeypatch, capsys):
+    work, _ = make_fixture_repo(tmp_path, "py_app")
+    s = make_settings(CODE_FREEZE_AT=datetime.now(timezone.utc) + timedelta(hours=1),
+                      TELEMETRY_URL="http://127.0.0.1:9/x")
+
+    async def ok(*_a, **_k):
+        return preflight.Check("stub", True, "stubbed")
+
+    monkeypatch.setattr("backend.config.get_settings", lambda: s)
+    monkeypatch.setattr(preflight, "check_models", ok)
+    monkeypatch.setattr(preflight, "check_opencode", ok)
+    code = run_factory.main(["preflight", "--repo", str(work)])
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "FAIL  telemetry" in out and "unreachable" in out
+    assert "PASS  push dry-run" in out and "PASS  budgets" in out
+
+
+def test_cli_preflight_passes_when_everything_does(tmp_path, monkeypatch, capsys):
+    work, _ = make_fixture_repo(tmp_path, "py_app")
+    s = make_settings(CODE_FREEZE_AT=datetime.now(timezone.utc) + timedelta(hours=1),
+                      TELEMETRY_URL="http://t.test/ok")
+
+    async def ok(*_a, **_k):
+        return preflight.Check("stub", True, "stubbed")
+
+    monkeypatch.setattr("backend.config.get_settings", lambda: s)
+    for name in ("check_models", "check_opencode", "check_telemetry"):
+        monkeypatch.setattr(preflight, name, ok)
+    assert run_factory.main(["preflight", "--repo", str(work), "--json"]) == 0
+    assert all(c["ok"] for c in json.loads(capsys.readouterr().out))
+
+
+def test_cli_preflight_rejects_a_non_repo(tmp_path, capsys):
+    assert run_factory.main(["preflight", "--repo", str(tmp_path)]) == 2
+
+
+def test_serve_rejects_a_non_repo(tmp_path):
+    assert run_factory.main(["serve", "--repo", str(tmp_path)]) == 2

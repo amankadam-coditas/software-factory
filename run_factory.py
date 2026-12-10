@@ -1,6 +1,8 @@
 """ForgeLine CLI entrypoint.
 
-  serve                                     start the server only (UI, proxy, API)
+  serve [--repo PATH]                       start the server only (UI, proxy, API)
+  preflight --repo PATH [--json]            check models, push, freeze, telemetry, skills,
+                                            OpenCode and budgets; non-zero exit on any fail
   run --repo PATH --feature FILE [--dark] [--no-listen]
                                             start the server and a new run; it then
                                             listens for change requests until the freeze
@@ -58,13 +60,34 @@ async def _serve(ctx, orchestrate=None) -> int:
     return code
 
 
-def _cmd_serve(_args) -> int:
+def _cmd_serve(args) -> int:
     from backend.app import build_context
     from backend.config import get_settings
 
-    ctx = build_context(get_settings(), Path.cwd() / ".factory")
-    print(f"ForgeLine serving on http://127.0.0.1:{ctx.settings.PROXY_PORT}")
-    return asyncio.run(_serve(ctx))
+    repo = Path(args.repo).resolve() if getattr(args, "repo", None) else None
+    if repo is not None and not (repo / ".git").exists():
+        print(f"{repo} is not a git repository", file=sys.stderr)
+        return 2
+    ctx = build_context(get_settings(), (repo or Path.cwd()) / ".factory", repo=repo)
+    print(f"ForgeLine serving on http://127.0.0.1:{ctx.settings.PROXY_PORT}"
+          + ("" if repo else "  (start a run from the control room, or bind with --repo)"))
+    try:
+        return asyncio.run(_serve(ctx))
+    except KeyboardInterrupt:
+        return 130
+
+
+def _cmd_preflight(args) -> int:
+    from backend import preflight
+    from backend.config import get_settings
+
+    repo = Path(args.repo).resolve()
+    if not (repo / ".git").exists():
+        print(f"{repo} is not a git repository", file=sys.stderr)
+        return 2
+    checks = asyncio.run(preflight.run_preflight(get_settings(), repo))
+    print(preflight.to_json(checks) if args.json else preflight.render(checks))
+    return 0 if all(c.ok for c in checks) else 1
 
 
 def _cmd_run(args, resume: bool = False) -> int:
@@ -80,6 +103,7 @@ def _cmd_run(args, resume: bool = False) -> int:
     if getattr(args, "dark", False):
         settings.DARK_FACTORY_MODE = True
     ctx = build_context(settings, repo / ".factory", repo=repo)
+    ctx.extras["run_owner"] = "cli"
 
     async def orchestrate() -> int:
         orch = build_orchestrator(ctx, listen=not getattr(args, "no_listen", False))
@@ -118,7 +142,11 @@ def _cmd_cr(args) -> int:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="run_factory")
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("serve")
+    sv = sub.add_parser("serve")
+    sv.add_argument("--repo", help="bind the server to a repo so the UI can start a run in it")
+    pf = sub.add_parser("preflight")
+    pf.add_argument("--repo", required=True)
+    pf.add_argument("--json", action="store_true", help="print the checks as JSON")
     r = sub.add_parser("run")
     r.add_argument("--repo", required=True)
     r.add_argument("--feature", required=True)
@@ -139,6 +167,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_probe(args)
     if args.cmd == "serve":
         return _cmd_serve(args)
+    if args.cmd == "preflight":
+        return _cmd_preflight(args)
     if args.cmd == "run":
         return _cmd_run(args)
     if args.cmd == "resume":
