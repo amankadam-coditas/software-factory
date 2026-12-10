@@ -1,9 +1,11 @@
-import { ChevronRight, Moon, Play, Sun } from "lucide-react";
+import { Bell, BellOff, ChevronRight, Moon, Play, Sun } from "lucide-react";
+import type { Attention } from "@/lib/notify";
 import { Button } from "@/components/ui/button";
 import { Tip } from "@/components/ui/tooltip";
 import { fmtSecs } from "@/lib/format";
 import { useNow, type useControlRoom } from "@/lib/useControlRoom";
 import { HarnessChip } from "./HarnessChip";
+import { RunControls, type RunControlsApi } from "./RunControls";
 
 export function useFreeze(cr: ReturnType<typeof useControlRoom>) {
   const now = useNow();
@@ -20,8 +22,22 @@ export function useTelemetryText(cr: ReturnType<typeof useControlRoom>) {
   return (cr.tel.status != null ? "HTTP " + cr.tel.status : "Failed") + " · " + age;
 }
 
-export function Header({ cr, title, dark, onTheme, canStart, onStart }: {
-  cr: ReturnType<typeof useControlRoom>; title: string; dark: boolean; onTheme: () => void; canStart: boolean; onStart: () => void;
+function NotifyToggle({ att }: { att: Attention }) {
+  if (!att.supported) return null;
+  const label = att.perm === "denied" ? "Notifications are blocked for this site in the browser settings"
+    : att.on ? "Notifications on: escalations and run outcomes while this tab is in the background"
+    : "Notify me about escalations and run outcomes";
+  return (
+    <Tip label={label}>
+      <Button variant="ghost" size="icon-sm" onClick={() => void att.toggle()} aria-pressed={att.on} aria-label="Notifications" disabled={att.perm === "denied"}>
+        {att.on ? <Bell className="text-brand" /> : <BellOff />}
+      </Button>
+    </Tip>
+  );
+}
+
+export function Header({ cr, ctl, att, title, dark, onTheme, canStart, onStart }: {
+  cr: ReturnType<typeof useControlRoom>; ctl: RunControlsApi; att: Attention; title: string; dark: boolean; onTheme: () => void; canStart: boolean; onStart: () => void;
 }) {
   const freeze = useFreeze(cr);
   const tel = useTelemetryText(cr);
@@ -39,6 +55,8 @@ export function Header({ cr, title, dark, onTheme, canStart, onStart }: {
       <Tip label={dark ? "Light mode" : "Dark mode"} shortcut="T">
         <Button variant="ghost" size="icon-sm" onClick={onTheme} aria-label="Toggle theme">{dark ? <Sun /> : <Moon />}</Button>
       </Tip>
+      <NotifyToggle att={att} />
+      <RunControls cr={cr} ctl={ctl} />
       {canStart && (
         <Tip label="Start a run" shortcut="N">
           <Button size="sm" onClick={onStart}><Play className="size-3.5" />Start run</Button>

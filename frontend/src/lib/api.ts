@@ -1,5 +1,6 @@
-// The only routes the server offers: /api/state, /api/events, /api/run, /api/change-request,
-// /api/escalations/:id/answer, /api/artifacts/:name, /api/diff, /api/tasks/:id.
+// The only routes the server offers: /api/state, /api/events, /api/run, /api/run/stop,
+// /api/run/resume, /api/change-request, /api/escalations/:id/answer, /api/artifacts/:name,
+// /api/diff, /api/tasks/:id.
 export async function api(path: string, opts?: RequestInit): Promise<Response> {
   const r = await fetch(path, opts);
   if (!r.ok) {
@@ -12,7 +13,10 @@ export async function api(path: string, opts?: RequestInit): Promise<Response> {
 const post = (path: string, body: unknown) =>
   api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
-export const startRun = (feature: string, repo: string | null) => post("/api/run", { feature, repo });
+export const startRun = (feature: string, repo: string | null, dark?: boolean) =>
+  post("/api/run", { feature, repo, ...(dark == null ? {} : { dark }) });
+export const stopRun = () => post("/api/run/stop", {});
+export const resumeRun = () => post("/api/run/resume", {});
 export const sendChangeRequest = (text: string) => post("/api/change-request", { text, operator_relayed: true });
 export const answerEscalation = (id: string, response: string) =>
   post(`/api/escalations/${encodeURIComponent(id)}/answer`, { response });

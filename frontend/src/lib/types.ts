@@ -11,7 +11,11 @@ export type TaskDetailDto = {
   task: Task; usage: TaskUsage; diff: string; diff_kind: "commit" | "working" | null;
   events: { ts: string; type: string; data: Record<string, any> }[];
 };
-export type ChangeRequest = { id: string; text: string; failed?: boolean; absorbed?: boolean; planned?: boolean };
+export type ChangeRequest = {
+  id: string; text: string; channel?: "http" | "inbox" | "poller"; operator_relayed?: boolean;
+  received_at?: string; absorbed_at?: string | null; failed?: boolean; absorbed?: boolean; planned?: boolean;
+  task_ids?: string[]; cancelled_task_ids?: string[]; error?: string | null;
+};
 export type Escalation = { id: string; question: string; proposed_default: string; raised_at?: string; timeout_s?: number };
 export type Telemetry = { configured?: boolean; last_sent_at?: string | null; last_status?: number | null };
 export type Harness = {
@@ -20,7 +24,9 @@ export type Harness = {
 };
 export type RunStateDto = {
   harness?: Harness;
-  stage?: string; running?: boolean; error?: string | null; repo?: string | null; repo_bound?: boolean;
+  stage?: string; running?: boolean; resumable?: boolean; stoppable?: boolean; dark_mode?: boolean;
+  defaults?: { dark?: boolean };
+  error?: string | null; repo?: string | null; repo_bound?: boolean;
   run_id?: string; feature?: string; started_at?: string; current_task_id?: string | null; finished?: boolean;
   deadline?: { phase?: string; seconds_to_freeze?: number | null };
   human_interventions?: number;

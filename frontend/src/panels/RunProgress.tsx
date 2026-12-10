@@ -1,5 +1,6 @@
 import { useMemo } from "react";
-import { Check, ChevronRight, CircleAlert, Hourglass, ListTree } from "lucide-react";
+import { Check, ChevronRight, CircleAlert, Hourglass, ListTree, Pause } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader } from "@/components/ui/card";
 import { cn } from "@/lib/cn";
@@ -7,6 +8,7 @@ import { fmtSecs, sentence } from "@/lib/format";
 import type { FactoryEvent } from "@/lib/events";
 import { useNow, type ControlRoom } from "@/lib/useControlRoom";
 import { EventRow } from "./EventList";
+import { ResumeButton, type RunControlsApi } from "./RunControls";
 
 const STEPS = [
   { label: "Scout", stages: ["SCOUT"] },
@@ -16,7 +18,7 @@ const STEPS = [
   { label: "Gate", stages: ["GATE"] },
   { label: "Listen", stages: ["LISTEN"] },
 ] as const;
-type StepState = "done" | "active" | "waiting" | "failed" | "todo";
+type StepState = "done" | "active" | "waiting" | "failed" | "paused" | "todo";
 
 const stepOf = (stage?: string) => STEPS.findIndex((s) => (s.stages as readonly string[]).includes(stage ?? ""));
 
@@ -37,11 +39,13 @@ function ago(ts: string, now: number) {
   return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.floor(s / 60)}m ago` : `${Math.floor(s / 3600)}h ago`;
 }
 
-export function RunProgress({ cr, onOpenTask, onOpenLog }: { cr: ControlRoom; onOpenTask: (id: string) => void; onOpenLog: () => void }) {
+export function RunProgress({ cr, ctl, onOpenTask, onOpenLog }: { cr: ControlRoom; ctl: RunControlsApi; onOpenTask: (id: string) => void; onOpenLog: () => void }) {
   const now = useNow();
   const st = cr.state, events = cr.events;
   const stage = st?.stage || "IDLE";
-  const p = useMemo(() => pipeline(stage, events), [stage, events]);
+  const stopped = !!st?.resumable;
+  const p0 = useMemo(() => pipeline(stage, events), [stage, events]);
+  const p = stopped && p0.status === "active" ? { ...p0, status: "paused" as const } : p0;
   const tasks = st?.tasks ?? [];
   const done = tasks.filter((t) => t.status === "DONE").length;
   const current = st?.current_task_id ? tasks.find((t) => t.id === st.current_task_id) : undefined;
@@ -58,6 +62,7 @@ export function RunProgress({ cr, onOpenTask, onOpenLog }: { cr: ControlRoom; on
   return (
     <Card>
       <CardHeader title="Run">
+        {stopped && <Badge tone="warn">Stopped</Badge>}
         {started && st?.running && <span className="text-caption tabular-nums text-muted-foreground">Running for {fmtSecs((now - started) / 1000)}</span>}
         {!!tasks.length && <span className="text-caption tabular-nums text-muted-foreground">{done} of {tasks.length} tasks done</span>}
       </CardHeader>
@@ -71,13 +76,15 @@ export function RunProgress({ cr, onOpenTask, onOpenLog }: { cr: ControlRoom; on
                 state === "done" && "text-muted-foreground",
                 state === "active" && "bg-brand/10 font-medium text-brand",
                 state === "waiting" && "bg-warning/15 font-medium text-warning",
+                state === "paused" && "bg-muted font-medium text-foreground",
                 state === "failed" && "bg-destructive/10 font-medium text-destructive",
                 state === "todo" && "text-faint-foreground")}>
                 {state === "done" ? <Check className="size-3.5 shrink-0 text-success" />
                   : state === "failed" ? <CircleAlert className="size-3.5 shrink-0" />
                   : state === "waiting" ? <Hourglass className="size-3.5 shrink-0" />
+                  : state === "paused" ? <Pause className="size-3.5 shrink-0" />
                   : <span className={cn("size-1.5 shrink-0 rounded-full bg-current", state === "active" && "animate-pulse")} />}
-                <span className="truncate">{state === "active" && p.sub ? p.sub : s.label}</span>
+                <span className="truncate">{(state === "active" || state === "paused") && p.sub ? p.sub : s.label}</span>
               </div>
               {i < STEPS.length - 1 && <ChevronRight className="size-3 shrink-0 text-faint-foreground" aria-hidden />}
             </li>
@@ -91,14 +98,26 @@ export function RunProgress({ cr, onOpenTask, onOpenLog }: { cr: ControlRoom; on
         </div>
       )}
 
+      {stopped && (
+        <div className="mx-4 mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg bg-muted/60 px-3 py-2.5">
+          <Pause className="size-4 shrink-0 text-muted-foreground" />
+          <div className="min-w-0 flex-1 text-label">
+            <div className="font-medium">Stopped at {sentence(stage)}</div>
+            <div className="text-muted-foreground">{current ? `${current.id} restarts from its base commit when you resume.` : "Resume to continue from here."}</div>
+          </div>
+          <ResumeButton ctl={ctl} />
+          {ctl.err && <p className="basis-full text-caption text-destructive" role="alert">{ctl.err}</p>}
+        </div>
+      )}
+
       <div className="flex flex-col gap-1 px-4 py-3">
-        <span className="text-caption text-muted-foreground">{current ? "Now working on" : idle ? "Status" : "Latest"}</span>
+        <span className="text-caption text-muted-foreground">{current ? (stopped ? "Was working on" : "Now working on") : idle ? "Status" : "Latest"}</span>
         {current ? (
           <button type="button" onClick={() => onOpenTask(current.id)}
             className="group -mx-2 flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left outline-none hover:bg-surface-hover focus-visible:ring-3 focus-visible:ring-ring/50">
             <span className="font-mono text-caption text-muted-foreground">{current.id}</span>
             <span className="min-w-0 flex-1 truncate text-body font-medium">{current.title}</span>
-            <span className="shrink-0 text-caption text-muted-foreground">{sentence(current.status)}{current.retries ? ` · retry ${current.retries}` : ""}</span>
+            <span className="shrink-0 text-caption text-muted-foreground">{stopped && ["RUNNING", "VERIFYING"].includes(current.status) ? "Interrupted" : sentence(current.status)}{current.retries ? ` · retry ${current.retries}` : ""}</span>
             <ChevronRight className="size-3.5 shrink-0 text-faint-foreground group-hover:text-foreground" />
           </button>
         ) : (

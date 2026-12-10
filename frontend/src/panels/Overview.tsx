@@ -7,6 +7,7 @@ import { phaseTone, sentence, stageTone } from "@/lib/format";
 import type { useControlRoom } from "@/lib/useControlRoom";
 import { TasksCard } from "./TasksCard";
 import { RunProgress } from "./RunProgress";
+import type { RunControlsApi } from "./RunControls";
 import type { View } from "./Sidebar";
 
 function Kpi({ label, children, loaded, tone }: { label: string; children: React.ReactNode; loaded: boolean; tone?: "bad" }) {
@@ -28,7 +29,7 @@ function Stat({ label, value, tone }: { label: string; value: React.ReactNode; t
   );
 }
 
-export function Overview({ cr, onView, onOpenTask }: { cr: ReturnType<typeof useControlRoom>; onView: (v: View) => void; onOpenTask: (id: string) => void }) {
+export function Overview({ cr, ctl, onView, onOpenTask }: { cr: ReturnType<typeof useControlRoom>; ctl: RunControlsApi; onView: (v: View) => void; onOpenTask: (id: string) => void }) {
   const st = cr.state, l = st?.ledger ?? {}, b = st?.budget ?? {}, loaded = cr.loaded;
   const stage = st?.stage || "IDLE", phase = st?.deadline?.phase || "NORMAL";
   const max = b.max_usd || 0, cost = l.cost_usd || 0;
@@ -37,7 +38,7 @@ export function Overview({ cr, onView, onOpenTask }: { cr: ReturnType<typeof use
   const reg = st?.tests_regressions || 0;
   return (
     <>
-      <RunProgress cr={cr} onOpenTask={onOpenTask} onOpenLog={() => onView("log")} />
+      <RunProgress cr={cr} ctl={ctl} onOpenTask={onOpenTask} onOpenLog={() => onView("log")} />
       <Card className="grid grid-cols-2 gap-px bg-border lg:grid-cols-5 [&>*:last-child]:col-span-2 lg:[&>*:last-child]:col-span-1">
         <Kpi label="Stage" loaded={loaded}><Badge tone={stageTone(stage)} dot className="h-6 px-2.5 text-label">{sentence(stage)}</Badge></Kpi>
         <Kpi label="Deadline phase" loaded={loaded}><Badge tone={phaseTone(phase)} dot className="h-6 px-2.5 text-label">{sentence(phase)}</Badge></Kpi>

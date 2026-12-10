@@ -155,6 +155,30 @@ def _harness_info(s: Settings, runner: Any) -> dict[str, Any]:
             "fallbacks": len(s.coding_chain[1:])}
 
 
+ENDED = ("DONE", "FAILED")
+
+
+def fresh_crs(ctx: AppContext) -> None:
+    """A new queue (reloaded from change_requests.json) for a new orchestrator, so a stopped
+    orchestrator's change-request listener can never checkpoint its stale state again."""
+    ctx.extras["crs"] = ChangeRequestQueue(ctx.factory_dir, emit=ctx.store.emit_nowait,
+                                           poll_url=ctx.settings.CR_POLL_URL)
+
+
+def launch(ctx: AppContext, coro: Any) -> None:
+    """Run the orchestrator in the background; a crash is reported to the UI, not lost."""
+    async def _go() -> None:
+        try:
+            await coro
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 - surface to the UI instead of dying silently
+            ctx.store.emit_nowait(Event(type="error", data={
+                "where": "run", "message": f"{type(e).__name__}: {e}"}))
+
+    ctx.extras["run_task"] = asyncio.create_task(_go())
+
+
 def run_active(ctx: AppContext) -> bool:
     task = ctx.extras.get("run_task")
     if task is not None and not task.done():
@@ -203,8 +227,13 @@ def create_app(ctx: AppContext) -> FastAPI:
         mgr = ctx.extras.get("escalations")
         data["escalations"] = [json.loads(e.model_dump_json()) for e in mgr.pending()] if mgr else []
         data["running"] = run_active(ctx)
+        # Stopped (from the UI, Ctrl+C or a server restart) before the run ended: can continue.
+        data["resumable"] = (st is not None and not data["running"] and ctx.repo is not None
+                             and st.stage not in ENDED)
+        data["stoppable"] = data["running"] and ctx.extras.get("run_owner") != "cli"
         data["repo_bound"] = ctx.repo is not None
         data["harness"] = _harness_info(s, ctx.extras.get("runner"))
+        data["defaults"] = {"dark": s.DARK_FACTORY_MODE}
         return data
 
     def registry() -> ProjectRegistry:
@@ -435,26 +464,54 @@ def create_app(ctx: AppContext) -> FastAPI:
             raise HTTPException(422, f"{repo} is not a git repository")
         if ctx.store.load() is not None and ctx.repo is not None:
             prev = ctx.store.load()
-            if prev and prev.stage not in ("DONE", "FAILED") and not prev.finished:
-                raise HTTPException(409, "an unfinished run exists; use `run_factory.py resume`")
+            if prev and prev.stage not in ENDED and not prev.finished:
+                raise HTTPException(409, "an unfinished run exists; resume it instead")
         if ctx.repo is None:
             bind_repo(ctx, repo)
         registry().add(repo)
         if body.dark is not None:
             ctx.settings.DARK_FACTORY_MODE = body.dark
+        fresh_crs(ctx)
         orch = build_orchestrator(ctx, listen=body.listen)
-
-        async def _go() -> None:
-            try:
-                await orch.run(body.feature)
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:  # noqa: BLE001 - surface to the UI instead of dying silently
-                ctx.store.emit_nowait(Event(type="error", data={
-                    "where": "run", "message": f"{type(e).__name__}: {e}"}))
-
-        ctx.extras["run_task"] = asyncio.create_task(_go())
+        launch(ctx, orch.run(body.feature))
         return {"started": True, "repo": str(repo)}
+
+    @app.post("/api/run/stop")
+    async def stop_run() -> Any:
+        """Stop the run this server owns. The agent is killed and state is checkpointed; the
+        task that was running restarts from its base commit on resume."""
+        if ctx.extras.get("run_owner") == "cli":
+            raise HTTPException(409, "this run belongs to the `run_factory.py` process; stop it there")
+        task = ctx.extras.get("run_task")
+        if task is None or task.done():
+            raise HTTPException(409, "no run is active")
+        orch = ctx.extras.get("orchestrator")
+        if orch is not None:
+            await orch.shutdown()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        st = ctx.store.load()
+        ctx.store.emit_nowait(Event(type="run_stopped", data={
+            "stage": st.stage if st else None, "task": st.current_task_id if st else None}))
+        return {"stopped": True, "stage": st.stage if st else None}
+
+    @app.post("/api/run/resume", status_code=202)
+    async def resume_run() -> Any:
+        from .core.orchestrator import build_orchestrator
+
+        if run_active(ctx):
+            raise HTTPException(409, "a run is already active")
+        if ctx.repo is None:
+            raise HTTPException(422, "select a project first")
+        st = ctx.store.load()
+        if st is None:
+            raise HTTPException(409, "there is no run to resume in this project")
+        if st.stage in ENDED:
+            raise HTTPException(409, f"the run already ended ({st.stage}); start a new one")
+        fresh_crs(ctx)
+        orch = build_orchestrator(ctx, listen=True)
+        launch(ctx, orch.resume())
+        return {"resumed": True, "stage": st.stage}
 
     dist = ROOT / "frontend" / "dist"
     if (dist / "assets").is_dir():

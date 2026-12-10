@@ -33,7 +33,8 @@ async def test_index_serves_the_control_room(tmp_path):
 def test_ui_source_uses_exactly_the_routes_the_server_offers():
     src = "".join(p.read_text(encoding="utf-8") for p in (ROOT / "frontend" / "src").rglob("*.ts*"))
     for route in ("/api/events", "/api/state", "/api/change-request", "/api/run", "/api/diff",
-                  "/api/artifacts/", "/api/escalations/", "/api/tasks/"):
+                  "/api/artifacts/", "/api/escalations/", "/api/tasks/", "/api/run/stop",
+                  "/api/run/resume"):
         assert route in src
     # model and repo text is only ever rendered as text
     assert "dangerouslySetInnerHTML" not in src and "innerHTML" not in src
@@ -138,6 +139,70 @@ async def test_an_unfinished_run_must_be_resumed_not_restarted(tmp_path):
     async with client_for(ctx) as c:
         r = await c.post("/api/run", json={"feature": "new"})
     assert r.status_code == 409 and "resume" in r.json()["detail"]
+
+
+class StuckOrch:
+    """Works until cancelled, like a real run mid-task."""
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.shut = False
+
+    async def run(self, feature: str) -> None:
+        self.calls.append("run")
+        await asyncio.Event().wait()
+
+    async def resume(self) -> None:
+        self.calls.append("resume")
+        await asyncio.Event().wait()
+
+    async def shutdown(self) -> None:
+        self.shut = True
+
+
+async def test_a_run_can_be_stopped_and_resumed_from_the_ui(tmp_path, monkeypatch):
+    work, _ = make_fixture_repo(tmp_path, "py_app")
+    fake = StuckOrch()
+
+    def build(ctx, listen=True, **k):
+        ctx.extras["orchestrator"] = fake          # as the real builder does
+        return fake
+    monkeypatch.setattr("backend.core.orchestrator.build_orchestrator", build)
+    ctx = build_context(make_settings(), work / ".factory", repo=work)
+    async with client_for(ctx) as c:
+        assert (await c.post("/api/run/stop")).status_code == 409           # nothing running
+        assert (await c.post("/api/run/resume")).status_code == 409         # nothing to resume
+        assert (await c.post("/api/run", json={"feature": "f"})).status_code == 202
+        await asyncio.sleep(0.02)
+        ctx.store.save(RunState(run_id="r1", repo=str(work), feature="f", stage="BUILD",
+                                current_task_id="T-01"))
+        st = (await c.get("/api/state")).json()
+        assert st["running"] and st["stoppable"] and not st["resumable"]
+        assert (await c.post("/api/run/resume")).status_code == 409         # already running
+        r = await c.post("/api/run/stop")
+        assert r.status_code == 200 and r.json()["stage"] == "BUILD" and fake.shut
+        st = (await c.get("/api/state")).json()
+        assert not st["running"] and st["resumable"] and not st["stoppable"]
+        stopped = [e for e in ctx.store.recent() if e.type == "run_stopped"]
+        assert stopped and stopped[-1].data["task"] == "T-01"
+        r = await c.post("/api/run/resume")
+        assert r.status_code == 202
+        await asyncio.sleep(0.02)
+        assert fake.calls == ["run", "resume"]
+        assert (await c.get("/api/state")).json()["running"] is True
+        await c.post("/api/run/stop")
+
+
+async def test_an_ended_run_cannot_be_resumed_and_a_cli_run_cannot_be_stopped(tmp_path):
+    work, _ = make_fixture_repo(tmp_path, "py_app")
+    ctx = build_context(make_settings(), work / ".factory", repo=work)
+    ctx.store.save(RunState(run_id="r1", repo=str(work), feature="f", stage="DONE"))
+    async with client_for(ctx) as c:
+        assert (await c.get("/api/state")).json()["resumable"] is False
+        r = await c.post("/api/run/resume")
+        assert r.status_code == 409 and "start a new one" in r.json()["detail"]
+        ctx.extras["run_owner"] = "cli"
+        assert (await c.get("/api/state")).json()["stoppable"] is False
+        assert (await c.post("/api/run/stop")).status_code == 409
 
 
 async def test_change_request_route_still_queues_text(tmp_path):

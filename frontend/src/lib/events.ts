@@ -4,7 +4,7 @@ import type { Tone } from "./types";
  *  so a type missing here is silently dropped: keep in step with the backend's emit calls. */
 export const EVENT_TYPES = [
   // run lifecycle
-  "run_started", "run_resumed", "run_finished", "run_frozen", "stage_changed", "phase_changed",
+  "run_started", "run_resumed", "run_stopped", "run_finished", "run_frozen", "stage_changed", "phase_changed",
   "lockdown_started", "deadline_stop", "git_setup", "git_lock_cleared", "scout",
   "plan_ready", "plan_rejected", "delta_plan_ready", "replan_failed",
   // tasks and git
@@ -74,6 +74,7 @@ function describe(type: string, d: Record<string, any>): Omit<FactoryEvent, keyo
   switch (type) {
     case "run_started": return m("Run started", "info", d.run_id ? `run ${d.run_id}` : undefined);
     case "run_resumed": return m(`Run resumed at ${human(d.stage)}`, "info");
+    case "run_stopped": return m(`Run stopped by the operator${d.stage ? " at " + human(d.stage) : ""}`, "warn", d.task ? `${d.task} restarts from its base commit on resume` : undefined);
     case "run_finished": return m(`Run finished: ${d.done ?? "?"} of ${d.total ?? "?"} tasks done`, (d.skipped?.length ? "warn" : "ok"),
       d.skipped?.length ? `Skipped: ${d.skipped.join(", ")}` : undefined);
     case "run_frozen": return m(`Frozen at ${short(d.head)}: ${d.done ?? "?"} of ${d.total ?? "?"} done, ${d.pushed ? "pushed" : "not pushed"}`, d.pushed ? "ok" : "bad");

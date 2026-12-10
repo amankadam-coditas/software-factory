@@ -17,6 +17,8 @@ import { LiveLog } from "@/panels/LiveLog";
 import { StartRunDialog } from "@/panels/StartRunDialog";
 import { TaskDrawer } from "@/panels/TaskDrawer";
 import { Segmented } from "@/components/ui/tabs";
+import { useRunControls } from "@/panels/RunControls";
+import { useAttention } from "@/lib/notify";
 
 
 export function App() {
@@ -25,6 +27,8 @@ export function App() {
   const activeProject = projects.data?.projects.find((p) => p.active);
   const theme = useTheme();
   const toggleTheme = theme.toggle;
+  const ctl = useRunControls(cr);
+  const att = useAttention(cr);
   const [view, setView] = useState<View>("overview");
   const [startOpen, setStartOpen] = useState(false);
   const [openTask, setOpenTask] = useState<string | null>(null);
@@ -51,7 +55,7 @@ export function App() {
           <main className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-page-canvas md:my-2 md:mr-2 md:ml-2 md:rounded-page md:shadow-page md:ring-1 md:ring-page-border">
             <Sidebar view={view} onView={setView} counts={counts} state={st} conn={cr.conn} projects={projects} className="hidden md:flex" />
             <section className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
-              <Header cr={cr} dark={theme.dark} onTheme={theme.toggle} canStart={canStart} onStart={() => setStartOpen(true)}
+              <Header cr={cr} ctl={ctl} att={att} dark={theme.dark} onTheme={theme.toggle} canStart={canStart} onStart={() => setStartOpen(true)}
                 title={VIEWS.find((v) => v.value === view)!.label} />
               <div className="flex flex-col gap-2 border-b border-border py-2 md:hidden">
                 <ProjectSwitcher projects={projects} />
@@ -63,9 +67,9 @@ export function App() {
                 <div key={view} className="animate-enter-fade mx-auto flex w-full max-w-6xl flex-col gap-4 p-4 md:p-6">
                   <RunErrorBanner stage={stage} error={st?.running ? null : st?.error} />
                   <EscalationBanner esc={cr.esc} onAnswer={cr.answer} />
-                  {view === "overview" && <Overview cr={cr} onView={setView} onOpenTask={setOpenTask} />}
+                  {view === "overview" && <Overview cr={cr} ctl={ctl} onView={setView} onOpenTask={setOpenTask} />}
                   {view === "tasks" && <TasksCard tasks={st?.tasks} loaded={cr.loaded} onOpen={setOpenTask} />}
-                  {view === "changes" && <ChangeRequestsCard crs={st?.change_requests ?? []} />}
+                  {view === "changes" && <ChangeRequestsCard crs={st?.change_requests ?? []} tasks={st?.tasks} events={cr.events} onOpenTask={setOpenTask} />}
                   {view === "artifacts" && <ArtifactsCard />}
                   {view === "preflight" && <PreflightCard project={activeProject} />}
                   {view === "log" && <LiveLog events={cr.events} tasks={st?.tasks} onOpenTask={setOpenTask} />}
@@ -76,7 +80,7 @@ export function App() {
         </div>
       </div>
       <TaskDrawer taskId={openTask} onClose={() => setOpenTask(null)} onOpenTask={setOpenTask} cr={cr} />
-      <StartRunDialog open={startOpen} onOpenChange={setStartOpen} onStarted={() => { void cr.reload(); void projects.refresh(); }} boundRepo={activeProject?.path ?? null} project={activeProject} />
+      <StartRunDialog open={startOpen} onOpenChange={setStartOpen} onStarted={() => { void cr.reload(); void projects.refresh(); }} boundRepo={activeProject?.path ?? null} project={activeProject} darkDefault={st?.defaults?.dark} />
     </TooltipProvider>
   );
 }
