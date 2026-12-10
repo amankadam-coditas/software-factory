@@ -53,3 +53,24 @@ export type PreflightCheck = { name: string; ok: boolean; detail: string };
 export type PreflightDto = { repo: string; ok: boolean; checks: PreflightCheck[] };
 export type Validation = { valid: boolean; reason: string; path: string };
 export type PickResult = { cancelled: boolean; path: string | null; validation: Validation | null };
+
+// Run history and model spend (/api/history, /api/usage), rebuilt from the project's
+// append-only events.jsonl and ledger.jsonl.
+export type ModelSpend = {
+  model: string; calls: number; prompt_tokens: number; completion_tokens: number; cached_tokens: number;
+  cost_usd: number; errors: number; avg_latency_ms: number; estimated_calls: number;
+  landed_after_failover: number; stages: Record<string, number>;
+};
+export type FailoverRoute = { from: string; to: string; count: number; statuses: Record<string, number>; last_at: string | null };
+export type RunOutcome = "running" | "finished" | "done" | "failed" | "frozen" | "stopped" | "budget" | "interrupted";
+export type RunSummary = {
+  run_id: string; feature: string | null; started_at: string; ended_at: string; stage: string | null;
+  outcome: RunOutcome; error: string | null; current: boolean;
+  tasks_total: number; tasks_done: number; tasks_failed: number; tasks_skipped: number;
+  commits: number; last_pushed_sha: string | null; resumes: number; stops: number;
+  escalations: number; change_requests: number;
+  calls: number; prompt_tokens: number; completion_tokens: number; cost_usd: number;
+  failovers: number; llm_errors: number; models: ModelSpend[]; failover_routes: FailoverRoute[];
+};
+export type HistoryDto = { runs: RunSummary[]; total_cost_usd: number };
+export type UsageDto = { run_id: string | null; models: ModelSpend[]; failover_routes: FailoverRoute[]; calls: number; cost_usd: number; failovers: number };

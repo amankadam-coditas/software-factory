@@ -113,7 +113,7 @@ class Orchestrator:
                               feature=feature, dark_mode=self.settings.DARK_FACTORY_MODE,
                               deadline_phase=self.governor.phase().value)
         self.checkpoint()
-        self.emit("run_started", run_id=self.state.run_id,
+        self.emit("run_started", run_id=self.state.run_id, feature=feature,
                   deadline_phase=self.state.deadline_phase,
                   seconds_to_freeze=self.governor.seconds_to_freeze())
         await self._drive()

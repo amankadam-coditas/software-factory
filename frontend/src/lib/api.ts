@@ -1,6 +1,6 @@
 // The only routes the server offers: /api/state, /api/events, /api/run, /api/run/stop,
 // /api/run/resume, /api/change-request, /api/escalations/:id/answer, /api/artifacts/:name,
-// /api/diff, /api/tasks/:id.
+// /api/diff, /api/tasks/:id, /api/history, /api/usage.
 export async function api(path: string, opts?: RequestInit): Promise<Response> {
   const r = await fetch(path, opts);
   if (!r.ok) {
@@ -43,3 +43,9 @@ import type { TaskDetailDto } from "./types";
 /** One task with usage, its full event history and its diff. 404 on servers older than this route. */
 export const fetchTask = async (id: string): Promise<TaskDetailDto> =>
   (await api(`/api/tasks/${encodeURIComponent(id)}`)).json();
+import type { HistoryDto, UsageDto } from "./types";
+/** Every run of the active project, newest first. */
+export const fetchHistory = async (): Promise<HistoryDto> => (await api("/api/history")).json();
+/** Spend per model and failover routes for one run ("current" or a run id), or all runs. */
+export const fetchUsage = async (run?: string): Promise<UsageDto> =>
+  (await api("/api/usage" + (run ? `?run=${encodeURIComponent(run)}` : ""))).json();

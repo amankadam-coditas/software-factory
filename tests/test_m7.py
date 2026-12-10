@@ -34,7 +34,7 @@ def test_ui_source_uses_exactly_the_routes_the_server_offers():
     src = "".join(p.read_text(encoding="utf-8") for p in (ROOT / "frontend" / "src").rglob("*.ts*"))
     for route in ("/api/events", "/api/state", "/api/change-request", "/api/run", "/api/diff",
                   "/api/artifacts/", "/api/escalations/", "/api/tasks/", "/api/run/stop",
-                  "/api/run/resume"):
+                  "/api/run/resume", "/api/history", "/api/usage"):
         assert route in src
     # model and repo text is only ever rendered as text
     assert "dangerouslySetInnerHTML" not in src and "innerHTML" not in src

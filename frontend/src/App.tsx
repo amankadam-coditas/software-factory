@@ -22,6 +22,7 @@ import { useAttention } from "@/lib/notify";
 import { useRoute } from "@/lib/route";
 import { RemoteContext, remoteWebUrl } from "@/lib/remote";
 import { StaleBanner } from "@/panels/StaleBanner";
+import { HistoryView } from "@/panels/HistoryView";
 
 const VIEW_IDS = VIEWS.map((v) => v.value);
 
@@ -104,6 +105,7 @@ export function App() {
                   {view === "changes" && <ChangeRequestsCard crs={st?.change_requests ?? []} tasks={st?.tasks} events={cr.events} onOpenTask={setOpenTask} />}
                   {view === "artifacts" && <ArtifactsCard sel={route.sub} onSel={(k) => go({ sub: k }, true)} onOpenTask={setOpenTask} />}
                   {view === "preflight" && <PreflightCard project={activeProject} />}
+                  {view === "history" && <HistoryView cr={cr} sel={route.sub} onSel={(id) => go({ sub: id }, true)} />}
                   {view === "log" && <LiveLog events={cr.events} tasks={st?.tasks} onOpenTask={setOpenTask} />}
                 </div>
               </div>

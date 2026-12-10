@@ -10,6 +10,9 @@ import { TasksCard } from "./TasksCard";
 import { RunProgress } from "./RunProgress";
 import type { RunControlsApi } from "./RunControls";
 import type { View } from "./Sidebar";
+import { fetchUsage } from "@/lib/api";
+import { useFetched } from "@/lib/useFetched";
+import { ModelSpendTable } from "./ModelSpend";
 
 function Kpi({ label, children, loaded, tone }: { label: string; children: React.ReactNode; loaded: boolean; tone?: "bad" }) {
   return (
@@ -61,6 +64,7 @@ export function Overview({ cr, ctl, onView, onOpenTask }: { cr: ReturnType<typeo
   const tasks = st?.tasks ?? [];
   const done = tasks.filter((t) => t.status === "DONE").length;
   const current = st?.current_task_id ? tasks.find((t) => t.id === st.current_task_id) : undefined;
+  const usage = useFetched(() => fetchUsage("current"), [st?.repo, st?.run_id, l.calls].join("|"), !!st?.run_id);
   return (
     <>
       <RunProgress cr={cr} ctl={ctl} onOpenTask={onOpenTask} onOpenLog={() => onView("log")} />
@@ -94,7 +98,7 @@ export function Overview({ cr, ctl, onView, onOpenTask }: { cr: ReturnType<typeo
           </CardContent>
         </Card>
         <Card>
-          <CardHeader title="Spend" />
+          <CardHeader title="Spend"><Button variant="ghost" size="sm" onClick={() => onView("history")}>Run history</Button></CardHeader>
           <CardContent className="flex flex-col gap-4">
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
               <Stat label="Cost" value={usd(cost, 4)} />
@@ -116,6 +120,14 @@ export function Overview({ cr, ctl, onView, onOpenTask }: { cr: ReturnType<typeo
                   : "No budget set"}
               </p>
             </div>
+            {!!st?.run_id && (l.calls || 0) > 0 && (
+              <div className="flex flex-col gap-2 border-t border-border pt-4">
+                <h3 className="text-caption font-medium text-muted-foreground">By model · latest run</h3>
+                {usage.data ? <ModelSpendTable models={usage.data.models} compactRows={3} />
+                  : usage.error ? <p className="text-caption text-muted-foreground">Model breakdown unavailable: {usage.error}</p>
+                  : <Skeleton className="h-8 w-full" />}
+              </div>
+            )}
           </CardContent>
         </Card>
       </div>

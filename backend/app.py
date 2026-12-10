@@ -22,6 +22,7 @@ from .models import Event, utcnow
 from .projects import (ProjectRegistry, describe, pick_folder, project_id, repo_name_from_url,
                        valid_clone_url, validate_repo)
 from .proxy.ledger import Ledger
+from .history import read_history, read_usage
 from .proxy.llm_proxy import KeyRegistry, ProxyService, build_router
 from .state_store import StateStore
 
@@ -448,6 +449,17 @@ def create_app(ctx: AppContext) -> FastAPI:
         return {"task": json.loads(task.model_dump_json()),
                 "usage": {**json.loads(usage.model_dump_json()), "total_tokens": usage.total_tokens},
                 "events": events, "diff": diff, "diff_kind": diff_kind}
+
+    @app.get("/api/history")
+    async def history() -> Any:
+        """Every run of the active project, newest first, with cost, outcome and model spend."""
+        return await asyncio.to_thread(read_history, ctx.factory_dir, ctx.store.load(),
+                                       run_active(ctx))
+
+    @app.get("/api/usage")
+    async def usage(run: str | None = None) -> Any:
+        """Spend per model and failover routes: one run (`?run=<id>` or `current`), else all."""
+        return await asyncio.to_thread(read_usage, ctx.factory_dir, run, ctx.store.load())
 
     @app.post("/api/change-request")
     async def change_request(body: ChangeRequestIn) -> Any:

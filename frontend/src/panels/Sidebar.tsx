@@ -1,4 +1,4 @@
-import { Activity, FileText, GitPullRequestArrow, LayoutDashboard, ListChecks, ShieldCheck } from "lucide-react";
+import { Activity, FileText, GitPullRequestArrow, History, LayoutDashboard, ListChecks, ShieldCheck } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/cn";
 import { phaseTone, sentence, stageTone } from "@/lib/format";
@@ -10,7 +10,7 @@ import { harnessDetail, harnessText } from "./HarnessChip";
 import { Tip } from "@/components/ui/tooltip";
 import { Kbd } from "@/components/ui/kbd";
 
-export type View = "overview" | "tasks" | "changes" | "artifacts" | "log" | "preflight";
+export type View = "overview" | "tasks" | "changes" | "artifacts" | "log" | "preflight" | "history";
 
 export const VIEWS: { value: View; label: string; icon: typeof Activity }[] = [
   { value: "overview", label: "Overview", icon: LayoutDashboard },
@@ -19,6 +19,7 @@ export const VIEWS: { value: View; label: string; icon: typeof Activity }[] = [
   { value: "artifacts", label: "Artifacts", icon: FileText },
   { value: "preflight", label: "Preflight", icon: ShieldCheck },
   { value: "log", label: "Live log", icon: Activity },
+  { value: "history", label: "Run history", icon: History },
 ];
 
 /** A sidebar badge means "look here": something failed, waits on the operator, or is new. */
