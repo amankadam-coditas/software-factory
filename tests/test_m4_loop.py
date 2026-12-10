@@ -103,6 +103,16 @@ def harness(tmp_path, monkeypatch):
                                          kill_grace_s=1)
     opencode_runner.configure(runner)
 
+    async def no_qa(state, **_kw):    # M4/M5 tests script the build loop only; QA has its own tests
+        from backend.models import QAReport
+        return QAReport(skipped_reason="disabled in this test")
+    async def no_gate(state, **_kw):
+        from backend.models import GateReport
+        return GateReport(pushed=True)
+    from backend.core import gate, qa_agent
+    monkeypatch.setattr(qa_agent, "run_qa", no_qa)
+    monkeypatch.setattr(gate, "final_gate", no_gate)
+
     class H:
         pass
     h = H()

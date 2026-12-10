@@ -267,6 +267,19 @@ class GitManager:
         await self._git("clean", "-fd", "-e", ".factory/")
         self._event("reset", sha=sha)
 
+    async def discard(self, paths: list[str]) -> None:
+        """Undo changes to specific paths: tracked files are restored to HEAD, untracked
+        ones are deleted."""
+        for rel in paths:
+            code, _, _ = await self._git("ls-files", "--error-unmatch", "--", rel, check=False)
+            if code == 0:
+                await self._git("checkout", "HEAD", "--", rel)
+            else:
+                try:
+                    (self.repo / rel).unlink()
+                except OSError:
+                    pass
+
     def clear_stale_lock(self) -> None:
         """Remove .git/index.lock left by a git process killed mid-operation."""
         lock = self.repo / ".git" / "index.lock"

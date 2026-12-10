@@ -18,7 +18,8 @@ from typing import Awaitable, Callable, Literal
 from ..config import Settings
 from ..models import DeadlinePhase
 
-WorkKind = Literal["task", "qa", "qa_extra", "compliance_review", "compliance_fix", "cr_task"]
+WorkKind = Literal["task", "qa", "qa_extra", "compliance_review", "compliance_fix", "cr_task",
+                   "gate"]
 
 LEAN_MIN, WRAP_UP_MIN, LOCKDOWN_MIN = 25, 15, 8
 OPTIONAL: frozenset[str] = frozenset({"qa_extra", "compliance_fix"})
@@ -84,6 +85,8 @@ class DeadlineGovernor:
     # ---- decisions --------------------------------------------------------------
     def may_start(self, work: WorkKind) -> bool:
         ph = self.phase()
+        if work == "gate":     # reports and verifies a green HEAD; starts nothing new itself
+            return ph != DeadlinePhase.LOCKDOWN
         if ph in (DeadlinePhase.WRAP_UP, DeadlinePhase.LOCKDOWN):
             return False
         if ph == DeadlinePhase.LEAN and work in ("qa_extra", "compliance_review"):

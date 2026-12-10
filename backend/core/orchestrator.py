@@ -10,8 +10,9 @@ Cross-cutting control:
 - A task that still fails after its fix retries is rolled back and replanned once (it may be
   split); if that fails too it is skipped along with its dependents.
 
-QA, GATE, escalations and telemetry plug in through the injected collaborators; the
-escalation and telemetry defaults are no-op stand-ins until M6."""
+After the task loop: QA (independent tests, committed only when green), then GATE (full
+suite, contract coverage, standards checks, review), each asked of the deadline governor.
+Escalations and telemetry plug in through the injected collaborators."""
 from __future__ import annotations
 
 import asyncio
@@ -24,12 +25,14 @@ from typing import Any, Awaitable, Callable
 
 from ..adapters.change_request import ChangeRequestQueue
 from ..adapters.skills import CompiledStandards, load_standards
+from ..adapters.telemetry import NullTelemetry, TelemetryReporter
 from ..config import Settings
 from ..models import (ChangeRequest, DeadlinePhase, Event, Plan, RunState, ScoutResult, Stage,
                       Task)
 from ..state_store import StateStore
-from . import builder, planner
+from . import builder, gate, planner, qa_agent
 from .deadline import DeadlineGovernor
+from .escalation import EscalationManager
 from .git_manager import GitError, GitManager, PushFailed, is_test_file
 from .scout import load_scout, scout as run_scout
 from .verifier import Verdict, verify
@@ -37,23 +40,6 @@ from .verifier import Verdict, verify
 ROOT = Path(__file__).resolve().parent.parent.parent
 FINAL = ("DONE", "SKIPPED", "CANCELLED")
 ScoutFn = Callable[[Path, GitManager, Settings, Callable[[Event], None]], Awaitable[ScoutResult]]
-
-
-# ---- collaborators that arrive in M6 (interfaces match the spec) ---------------------
-class NullEscalations:
-    """Dark-factory behaviour: every escalation resolves to its proposed default."""
-    def __init__(self, factory_dir: Path) -> None:
-        self.factory_dir = factory_dir
-
-    async def raise_(self, question: str, proposed_default: str, context: dict) -> Any:
-        with open(self.factory_dir / "ASSUMPTIONS.md", "a", encoding="utf-8") as fh:
-            fh.write(f"\n- [AUTO-RESOLVED] {question} -> {proposed_default}\n")
-        return {"response": proposed_default, "auto_resolved": True}
-
-
-class NullTelemetry:
-    async def send(self, state: RunState, final: bool = False) -> None:
-        pass
 
 
 # ---- orchestrator --------------------------------------------------------------------
@@ -73,8 +59,12 @@ class Orchestrator:
         self.crs = crs or ChangeRequestQueue(self.factory, emit=store.emit_nowait,
                                              poll_url=settings.CR_POLL_URL)
         self.crs.add_listener(self._on_cr)
-        self.escalations = escalations or NullEscalations(self.factory)
+        self.escalations = escalations or EscalationManager(settings, store, self.factory)
+        if hasattr(self.escalations, "attach"):
+            self.escalations.attach(self)
         self.telemetry = telemetry or NullTelemetry()
+        if hasattr(self.telemetry, "bind"):
+            self.telemetry.bind(lambda: self.state, self.governor)
         self._scout_fn = scout_fn or (lambda r, g, s, e: run_scout(r, g, s, emit=e))
         self.standards = standards
         self.scout_result: ScoutResult | None = None
@@ -158,7 +148,7 @@ class Orchestrator:
             pass
         if self.state is not None:
             self.checkpoint()
-            await self.telemetry.send(self.state, final=True)
+            await self.telemetry.send("shutdown")
 
     # ---- change-request arrival (sync callback from the queue) ---------------------
     def _on_cr(self, cr: ChangeRequest) -> None:
@@ -239,17 +229,23 @@ class Orchestrator:
         self.set_stage(Stage.DONE)
         self.emit("run_frozen", head=head, pushed=pushed, last_pushed_sha=st.last_pushed_sha,
                   done=sum(t.status == "DONE" for t in st.tasks), total=len(st.tasks))
-        await self.telemetry.send(st, final=True)
 
     # ---- the state machine ---------------------------------------------------------
     async def _drive(self) -> None:
+        await self._drive_inner()
+        # Guaranteed delivery of the final snapshot: the trigger loop is already cancelled.
+        await self.telemetry.send("run_end")
+
+    async def _drive_inner(self) -> None:
         st = self.state
         assert st is not None
         bg = [asyncio.create_task(self.governor.watch(
                   self._on_phase, self.watch_interval_s,
                   start=DeadlinePhase(st.deadline_phase))),
               asyncio.create_task(self.crs.watch_inbox(interval_s=self.inbox_interval_s)),
-              asyncio.create_task(self.crs.poll())]
+              asyncio.create_task(self.crs.poll()),
+              asyncio.create_task(self.telemetry.run_triggers()),
+              asyncio.create_task(self.telemetry.run_heartbeat())]
         await asyncio.sleep(0)
         if self.governor.phase() == DeadlinePhase.LOCKDOWN:
             # Started (or resumed) past the lockdown line: no work, only the final checks.
@@ -306,6 +302,8 @@ class Orchestrator:
         await self._task_loop()
         await self._final_push()
         self._update_cr_absorption()
+        await self._qa_and_gate()
+        self._update_cr_absorption()
 
     async def _enter_listen(self) -> None:
         st = self.state
@@ -317,7 +315,6 @@ class Orchestrator:
         self.emit("run_finished", done=done, total=len(st.tasks),
                   skipped=[t.id for t in st.tasks if t.status == "SKIPPED"],
                   last_pushed_sha=st.last_pushed_sha)
-        await self.telemetry.send(st, final=not self.listen)
 
     async def _listen(self) -> None:
         st = self.state
@@ -352,6 +349,8 @@ class Orchestrator:
         if st.last_pushed_sha is None:
             st.last_pushed_sha = await self.git.remote_head() or base
         sr = self.scout_result
+        st.tests_baseline_passed = sr.baseline.n_passed or sr.baseline.summary_counts.get("passed", 0)
+        st.tests_current_passed = st.tests_current_passed or st.tests_baseline_passed
         if not sr.install_ok and not sr.baseline_ran:
             await self.escalations.raise_(
                 "Install and baseline tests both failed.",
@@ -386,6 +385,10 @@ class Orchestrator:
         st.tasks = p.tasks
         st.plan_done = True
         self.checkpoint()
+        for question in p.escalations:
+            await self.escalations.raise_(
+                question, "Proceed with the most conservative reasonable assumption.",
+                {"source": "planner"})
         return True
 
     async def _recover(self) -> None:
@@ -514,6 +517,10 @@ class Orchestrator:
             self._apply_delta(p, origin=cr.id)
             self.crs.mark_planned(cr.id, [t.id for t in p.tasks], p.cancel_task_ids)
             self.checkpoint()
+            for question in p.escalations:
+                await self.escalations.raise_(
+                    question, "Proceed with the most conservative reasonable assumption.",
+                    {"source": "delta_plan", "cr": cr.id})
 
     def _apply_delta(self, p: Plan, origin: str, replaced: Task | None = None) -> None:
         st = self.state
@@ -566,6 +573,67 @@ class Orchestrator:
                 self.crs.mark_failed(cr.id, "none of its tasks shipped")
         self.checkpoint()
 
+    # ---- QA and gate -----------------------------------------------------------------------
+    async def _qa_and_gate(self) -> None:
+        """Independent tests, then the final gate. Neither may leave HEAD red: a crash in
+        either one is recorded and the green HEAD stands."""
+        st = self.state
+        assert st is not None and self.scout_result is not None
+        if not any(t.status == "DONE" for t in st.tasks):
+            return
+        head = await self.git.head()
+        if st.qa_head != head and self.governor.may_start("qa"):
+            self.set_stage(Stage.QA)
+            try:
+                rep = await qa_agent.run_qa(st, git=self.git, settings=self.settings,
+                                            scout=self.scout_result, governor=self.governor,
+                                            standards=self.standards,
+                                            emit=self.store.emit_nowait)
+                if rep.committed_sha and not rep.pushed and self.git.auto_push:
+                    await self._push([])
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                await self._stage_failed("QA", e, head)
+            self.checkpoint()
+        head = await self.git.head()
+        if st.gate_head != head and self.governor.may_start("gate"):
+            self.set_stage(Stage.GATE)
+            try:
+                rep2 = await gate.final_gate(st, git=self.git, settings=self.settings,
+                                             scout=self.scout_result, standards=self.standards,
+                                             governor=self.governor, run_fix=self._gate_fix,
+                                             emit=self.store.emit_nowait)
+                if not rep2.pushed and self.git.auto_push:
+                    await self._push([])
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                await self._stage_failed("GATE", e, head)
+            self.set_stage(Stage.GATE)
+            self.checkpoint()
+
+    async def _stage_failed(self, where: str, exc: Exception, head: str) -> None:
+        self.emit("error", where=where, message=f"{type(exc).__name__}: {exc}",
+                  traceback=traceback.format_exc()[-4000:])
+        self.git.clear_stale_lock()
+        try:
+            await self.git.reset_hard(head)
+        except GitError:
+            pass
+
+    async def _gate_fix(self, task: Task) -> bool:
+        """Run a gate-created fix task through the normal build, verify, ship pipeline."""
+        st = self.state
+        assert st is not None
+        st.tasks.append(task)
+        self.emit("task_status", task=task.id, status=task.status, title=task.title,
+                  origin="gate")
+        await self._run_task_job(task)
+        self._update_cr_absorption()
+        self.set_stage(Stage.GATE)
+        return task.status == "DONE"
+
     # ---- one task ------------------------------------------------------------------------
     def _test_hint(self, task: Task) -> str:
         sr = self.scout_result
@@ -592,6 +660,11 @@ class Orchestrator:
         verdict: Verdict = await verify(task, self.scout_result, self.git,
                                         full=self.scout_result.test_strategy == "full",
                                         since=task.base_sha, settings=self.settings)
+        st = self.state
+        if self.scout_result.test_strategy == "full":
+            st.tests_current_passed = verdict.run.n_passed
+            st.tests_current_failed = verdict.run.n_failed
+        st.tests_regressions = len(verdict.regressions)
         self.emit("test_run", stage="VERIFY", task=task.id, passed=verdict.passed,
                   n_passed=verdict.run.n_passed, n_failed=verdict.run.n_failed,
                   regressions=verdict.regressions, new_failures=verdict.new_failures,
@@ -740,8 +813,11 @@ def build_orchestrator(ctx: Any, *, scout_fn: ScoutFn | None = None,
     runner = opencode_runner.AgentRunner(s, ctx.proxy.registry, emit=ctx.store.emit_nowait)
     opencode_runner.configure(runner)
     governor = DeadlineGovernor.from_settings(s)
+    escalations = EscalationManager(s, ctx.store, ctx.factory_dir)
+    telemetry = TelemetryReporter(s, ctx.factory_dir, ctx.store, ctx.ledger, governor=governor)
     orch = Orchestrator(s, ctx.store, git, governor, ctx.extras.get("crs"),
+                        escalations=escalations, telemetry=telemetry,
                         scout_fn=scout_fn, listen=listen)
     ctx.extras.update(git=git, orchestrator=orch, runner=runner, governor=governor,
-                      crs=orch.crs)
+                      crs=orch.crs, escalations=escalations, telemetry=telemetry)
     return orch

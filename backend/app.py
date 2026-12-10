@@ -25,6 +25,10 @@ ARTIFACTS = {"INCEPTION_SPEC.md", "ASSUMPTIONS.md", "TASKS.json", "REPO_MAP.md",
              "baseline.json", "state.json", "change_requests.json"}
 
 
+class AnswerIn(BaseModel):
+    response: str
+
+
 class ChangeRequestIn(BaseModel):
     text: str
     operator_relayed: bool = True
@@ -79,15 +83,25 @@ def create_app(ctx: AppContext) -> FastAPI:
 
         async def gen():
             yield ": connected\n\n"
-            while True:
-                try:
-                    ev = await asyncio.wait_for(anext(sub), timeout=15)
-                except asyncio.TimeoutError:
-                    yield ": keep-alive\n\n"
-                    continue
-                except StopAsyncIteration:
-                    return
-                yield f"event: {ev.type}\ndata: {ev.model_dump_json()}\n\n"
+            nxt: asyncio.Future | None = None
+            try:
+                while True:
+                    # Never cancel `anext` on a timeout: that would close the subscription.
+                    if nxt is None:
+                        nxt = asyncio.ensure_future(anext(sub))
+                    done, _ = await asyncio.wait({nxt}, timeout=15)
+                    if not done:
+                        yield ": keep-alive\n\n"
+                        continue
+                    fut, nxt = nxt, None
+                    try:
+                        ev = fut.result()
+                    except StopAsyncIteration:
+                        return
+                    yield f"event: {ev.type}\ndata: {ev.model_dump_json()}\n\n"
+            finally:
+                if nxt is not None:
+                    nxt.cancel()
 
         return StreamingResponse(gen(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache"})
@@ -116,6 +130,17 @@ def create_app(ctx: AppContext) -> FastAPI:
             raise HTTPException(422, "empty change request")
         cr = await crs.submit(body.text, "http", operator_relayed=body.operator_relayed)
         return json.loads(cr.model_dump_json())
+
+    @app.post("/api/escalations/{escalation_id}/answer")
+    async def answer_escalation(escalation_id: str, body: AnswerIn) -> Any:
+        mgr = ctx.extras.get("escalations")
+        if mgr is None:
+            raise HTTPException(404, "no escalation manager")
+        try:
+            mgr.answer(escalation_id, body.response)
+        except KeyError:
+            raise HTTPException(404, "no such open escalation")
+        return {"ok": True}
 
     @app.get("/")
     async def index() -> Any:

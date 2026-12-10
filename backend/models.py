@@ -240,9 +240,52 @@ class RunState(BaseModel):
     finished: bool = False
     spec: Spec | None = None
     error: str | None = None
+    # Telemetry and stage bookkeeping (M6).
+    tests_baseline_passed: int = 0
+    tests_current_passed: int = 0
+    tests_current_failed: int = 0
+    tests_regressions: int = 0
+    qa_tests_added: int = 0
+    qa_rounds: int = 0
+    qa_head: str | None = None       # HEAD after the last QA pass; QA reruns only on new work
+    gate_head: str | None = None     # HEAD after the last gate; the gate reruns only on new work
 
     def task(self, task_id: str) -> Task | None:
         return next((t for t in self.tasks if t.id == task_id), None)
+
+
+class QAReport(BaseModel):
+    round: int = 1
+    files: list[str] = []
+    tests_written: int = 0
+    tests_kept: list[str] = []
+    tests_dropped: list[dict[str, str]] = []     # {"id", "reason"}
+    triage: str = ""                              # what happened to the failures
+    builder_fix: str = "not needed"               # not needed | shipped | rolled_back | skipped
+    committed_sha: str | None = None
+    pushed: bool = False
+    skipped_reason: str | None = None
+    notes: list[str] = []
+
+
+class GateReport(BaseModel):
+    head: str | None = None
+    suite_ok: bool = True
+    suite_reasons: list[str] = []
+    n_passed: int = 0
+    n_failed: int = 0
+    regressions: list[str] = []
+    contracts_present: list[str] = []
+    contracts_missing: list[str] = []
+    findings: list[dict[str, Any]] = []           # Finding dicts plus a `source`
+    fix_tasks: list[str] = []
+    llm_review: str = "not run"                   # not run | ran | refused | failed
+    pushed: bool = False
+    notes: list[str] = []
+
+    @property
+    def blockers(self) -> list[dict[str, Any]]:
+        return [f for f in self.findings if f.get("severity") == "BLOCKER"]
 
 
 class TelemetrySnapshot(BaseModel):
