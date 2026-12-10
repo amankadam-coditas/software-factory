@@ -224,6 +224,8 @@ class RunState(BaseModel):
     commits: list[str] = []
     dark_mode: bool = True
     finished: bool = False
+    spec: Spec | None = None
+    error: str | None = None
 
     def task(self, task_id: str) -> Task | None:
         return next((t for t in self.tasks if t.id == task_id), None)
