@@ -1,0 +1,26 @@
+%% ForgeLine: one run from feature request to shipped code.
+%% Explained in Docs/HOW_IT_WORKS.md.
+flowchart TD
+    START(["Feature request + unknown git repo"]) --> SCOUT
+
+    SCOUT["1 · SCOUT<br/>detect stack, install,<br/>run tests = baseline"] --> PLAN
+    PLAN["2 · PLAN<br/>2–6 tasks + contract tokens<br/>(exact names from the request)"] --> LOOP
+
+    subgraph LOOP["3 · BUILD and VERIFY, one task at a time"]
+        direction TB
+        B["OpenCode agent writes the code<br/>(model calls via the LLM proxy)"] --> G{"Diff guard OK<br/>and tests green?"}
+        G -->|yes| SHIP["Commit + push"]
+        G -->|no, retries left| FIX["Fix attempt with the error output"]
+        FIX --> G
+        G -->|no, out of retries| RB["Roll back to last green commit<br/>replan or skip"]
+    end
+
+    LOOP --> QA["4 · QA<br/>independent tests written<br/>from the request only"]
+    QA --> GATE["5 · FINAL GATE<br/>full suite, every token present,<br/>standards, secret scan"]
+    GATE --> LISTEN["6 · LISTEN<br/>wait for change requests"]
+    LISTEN -->|change request| PLAN
+    LISTEN -->|code freeze| DONE(["Last green commit on the remote<br/>is the result"])
+
+    DL[["Deadline governor<br/>NORMAL → LEAN → WRAP_UP → LOCKDOWN"]] -.->|limits what may start| LOOP
+    DL -.-> QA
+    DL -.-> GATE
