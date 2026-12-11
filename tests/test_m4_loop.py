@@ -355,6 +355,11 @@ async def test_crash_mid_task_resumes_from_state(harness):
     assert st.error is None, st.error
     # the restart is a logged human input
     assert [h["kind"] for h in st.human_inputs] == ["restart"] and st.human_interventions == 1
+    # the trail is in the fork: trailers on the commits and a pushed report branch
+    trailers = git(h.bare, "log", "-1", "--format=%(trailers:only)", "main")
+    assert "Factory-Task: T-03" in trailers and f"Factory-Run: {st.run_id}" in trailers
+    report = git(h.bare, "show", "forgeline-run-report:RUN_REPORT.md")
+    assert f"# ForgeLine run `{st.run_id}`" in report and "**restart**" in report
     assert [t.status for t in st.tasks] == ["DONE"] * 3
     assert remote_log(h.bare)[:3] == ["feat(T-03): Add power", "feat(T-02): Add divide",
                                       "feat(T-01): Add multiply"]

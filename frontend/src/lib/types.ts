@@ -31,6 +31,8 @@ export type RunStateDto = {
   deadline?: { phase?: string; seconds_to_freeze?: number | null };
   human_interventions?: number;
   telemetry?: Telemetry;
+  /** The status block the factory reports (event status protocol), as plain text. */
+  status_text?: string | null;
   tasks?: Task[];
   tests_baseline_passed?: number; tests_current_passed?: number; tests_current_failed?: number;
   tests_regressions?: number; qa_tests_added?: number;

@@ -10,12 +10,13 @@ Every item keeps the invariants in `CLAUDE.md`. Each new limit becomes a `Settin
 | --- | --- |
 | 10 deadline settings | built and tested |
 | 1 build gate | built and tested. Also: a frontend with no tests is now detected as a stack and verified by its build and typecheck |
-| 8 telemetry | built and tested. Not done: showing the status block in the control room (`.factory/STATUS.md` is written on every send) |
-| 2 QA fix loop | built and tested. Tests and fixes still go into one commit, not two |
+| 8 telemetry | built and tested. The status block is also shown on the control room overview |
+| 2 QA fix loop | built and tested. The fix is committed first, then the tests, each green on its own |
 | 5 pack-driven checks | built and tested. Nested skill folders are read, and preflight shows the check count and any warnings |
 | 6 tests-required rule | built and tested |
 | 3 rehearsal runs | not started: needs provider credits and a target repo |
-| 9, 7, 4 (below the cut line) | not started |
+| 9 trail in the fork | built and tested: `Factory-*` commit trailers, a `forgeline-run-report` branch pushed after each gate and at run end, and `run_factory.py export` |
+| 7, 4 (below the cut line) | not started |
 
 ## Timeline constraints
 

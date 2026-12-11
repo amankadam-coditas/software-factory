@@ -50,6 +50,7 @@ uv run python run_factory.py preflight --repo C:\path\to\target-repo
 ```
 
 - `probe` sends one forced tool call to each configured model and prints status, latency and tokens. It exits non-zero if the primary model fails.
+- The run's trail is in the fork: every factory commit carries `Factory-*` trailers (task, run, tests, tokens, cost, model, human inputs), and `RUN_REPORT.md` with the run's artifacts is pushed to the `REPORT_BRANCH` branch (default `forgeline-run-report`) after each gate and at run end, without touching the target branch. `uv run python run_factory.py export --repo <path> --out run.zip` bundles `.factory/` for judges; secrets are redacted.
 - `preflight` checks: models, push dry-run to the target branch, freeze time (future, with timezone), telemetry endpoint (2xx), skills compile, OpenCode version and warm cache, and budgets. It prints PASS/FAIL per check and exits non-zero on any failure. Add `--json` for machine output.
 
 If the OpenCode cache check fails, run one agent task once while online (for example a fixture run) so it can fetch its provider package.

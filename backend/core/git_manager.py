@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 from pathlib import Path, PurePosixPath
 from typing import Callable
@@ -95,11 +96,13 @@ class GitManager:
         self._factory: set[str] = self._load_set(self._factory_path)
 
     # ---- plumbing ------------------------------------------------------------
-    async def _git(self, *args: str, check: bool = True, timeout: int | None = None) -> tuple[int, str, str]:
+    async def _git(self, *args: str, check: bool = True, timeout: int | None = None,
+                   env: dict[str, str] | None = None) -> tuple[int, str, str]:
         proc = await asyncio.create_subprocess_exec(
             "git", *args, cwd=str(self.repo),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            stdin=asyncio.subprocess.DEVNULL)
+            stdin=asyncio.subprocess.DEVNULL,
+            env={**os.environ, **env} if env else None)
         try:
             out, err = await asyncio.wait_for(proc.communicate(), timeout or self.timeout_s)
         except asyncio.TimeoutError:
@@ -243,15 +246,40 @@ class GitManager:
     async def log_stat(self, since: str) -> str:
         return (await self._git("log", "--stat", "--no-color", f"{since}..HEAD"))[1]
 
+    # ---- trailers ------------------------------------------------------------
+    trailer_source: Callable[[], dict[str, str]] | None = None
+
+    def _trailer_lines(self, message: str, trailers: dict[str, str] | None) -> list[str]:
+        out: dict[str, str] = {}
+        m = re.match(r"^[a-z]+\(([^)]+)\):", message)
+        if m:
+            out["Factory-Task"] = m.group(1)
+        if self.trailer_source is not None:
+            try:
+                out.update(self.trailer_source() or {})
+            except Exception:  # noqa: BLE001 - trailers are a report, never a reason to fail
+                pass
+        out.update(trailers or {})
+        return [f"{k}: {' '.join(str(v).split())}" for k, v in out.items() if str(v).strip()]
+
     # ---- mutations -----------------------------------------------------------
-    async def commit(self, message: str) -> str:
+    async def commit(self, message: str, *, paths: list[str] | None = None,
+                     trailers: dict[str, str] | None = None) -> str:
+        """Commit everything (or only `paths`). Trailers from `trailer_source` (run-level:
+        tests, tokens, cost, human inputs) and `trailers` are appended as a final paragraph,
+        with `Factory-Task` taken from a `type(TASK): subject` message."""
         await self.restore_tracked_junk()
-        await self._git("add", "-A")
+        if paths:
+            await self._git("add", "-A", "--", *paths)
+        else:
+            await self._git("add", "-A")
         code, _, _ = await self._git("diff", "--cached", "--quiet", check=False)
         if code == 0:
             raise GitError("nothing to commit")
+        lines = self._trailer_lines(message, trailers)
+        extra = ["-m", "\n".join(lines)] if lines else []
         await self._git("-c", f"user.name={AUTHOR_NAME}", "-c", f"user.email={AUTHOR_EMAIL}",
-                        "commit", "--no-verify", "-m", message)
+                        "commit", "--no-verify", "-m", message, *extra)
         sha = await self.head()
         self._event("commit", sha=sha, message=message)
         return sha
@@ -272,6 +300,53 @@ class GitManager:
             await asyncio.sleep(min(2 ** attempt, 8) * 0.25)
         self._event("error", where="push", message=last)
         raise PushFailed(last)
+
+    async def publish_report(self, files: dict[str, bytes], branch: str, message: str) -> str | None:
+        """Commit `files` as the whole tree of `branch`, on top of its previous tip, and push
+        it. Plumbing only, through a private index: the working tree, the real index and the
+        target branch are never touched. Returns the commit, or None when nothing changed."""
+        if not branch or branch == self.branch:
+            raise GitError("the report branch must differ from the target branch")
+        ref = f"refs/heads/{branch}"
+        index = self.factory_dir / "report.index"
+        blobs = self.factory_dir / "report_blobs"
+        index.unlink(missing_ok=True)
+        blobs.mkdir(parents=True, exist_ok=True)
+        env = {"GIT_INDEX_FILE": str(index)}
+        ident = {"GIT_AUTHOR_NAME": AUTHOR_NAME, "GIT_AUTHOR_EMAIL": AUTHOR_EMAIL,
+                 "GIT_COMMITTER_NAME": AUTHOR_NAME, "GIT_COMMITTER_EMAIL": AUTHOR_EMAIL}
+        try:
+            parent = None
+            if self.auto_push:      # continue the remote branch so the push fast-forwards
+                code, _, _ = await self._git("fetch", "--quiet", self.remote, f"+{ref}:{ref}",
+                                             check=False)
+            code, out, _ = await self._git("rev-parse", "--verify", "--quiet", ref, check=False)
+            if code == 0 and out.strip():
+                parent = out.strip()
+            await self._git("read-tree", "--empty", env=env)
+            for i, (name, data) in enumerate(sorted(files.items())):
+                tmp = blobs / f"{i}.blob"
+                tmp.write_bytes(data)
+                sha = (await self._git("hash-object", "-w", str(tmp)))[1].strip()
+                await self._git("update-index", "--add", "--cacheinfo",
+                                f"100644,{sha},{name}", env=env)
+            tree = (await self._git("write-tree", env=env))[1].strip()
+            if parent is not None:
+                ptree = (await self._git("rev-parse", f"{parent}^{{tree}}"))[1].strip()
+                if ptree == tree:
+                    return None
+            args = ["commit-tree", tree, "-m", message] + (["-p", parent] if parent else [])
+            commit = (await self._git(*args, env=ident))[1].strip()
+            await self._git("update-ref", ref, commit)
+            if self.auto_push:
+                await self._git("push", "--quiet", self.remote, f"{commit}:{ref}")
+            self._event("report_published", branch=branch, sha=commit, files=len(files),
+                        pushed=self.auto_push)
+            return commit
+        finally:
+            index.unlink(missing_ok=True)
+            for f in blobs.glob("*.blob"):
+                f.unlink(missing_ok=True)
 
     async def remote_head(self) -> str | None:
         code, out, _ = await self._git("ls-remote", self.remote, f"refs/heads/{self.branch}",

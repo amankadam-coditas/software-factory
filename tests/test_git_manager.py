@@ -121,3 +121,76 @@ async def test_factory_test_registry_persists(repo):
 ])
 def test_is_test_path(path, expected):
     assert is_test_path(path) is expected
+
+
+# ---- trail: trailers, path-limited commits, report branch ----------------------------------
+async def test_commit_carries_trailers_and_task_id(repo):
+    work, _ = repo
+    gm = GitManager(work, "origin", "main")
+    await gm.setup()
+    gm.trailer_source = lambda: {"Factory-Run": "r1", "Factory-Tests": "3/3 passing"}
+    (work / "app" / "main.py").write_text("def main():\n    return 2\n", encoding="utf-8")
+    await gm.commit("feat(T-02): change main", trailers={"Factory-Model": "m-a"})
+    body = git(work, "log", "-1", "--format=%B")
+    assert body.splitlines()[0] == "feat(T-02): change main"
+    trailers = git(work, "log", "-1", "--format=%(trailers:only)").splitlines()
+    assert trailers == ["Factory-Task: T-02", "Factory-Run: r1", "Factory-Tests: 3/3 passing",
+                        "Factory-Model: m-a"]
+
+
+async def test_commit_limited_to_paths_leaves_the_rest(repo):
+    work, _ = repo
+    gm = GitManager(work, "origin", "main")
+    await gm.setup()
+    (work / "app" / "main.py").write_text("x = 1\n", encoding="utf-8")
+    (work / "README.md").write_text("changed\n", encoding="utf-8")
+    await gm.commit("fix(QA-FIX): only main", paths=["app/main.py"])
+    assert git(work, "show", "--name-only", "--format=", "HEAD").split() == ["app/main.py"]
+    assert git(work, "status", "--porcelain").strip() == "M README.md"
+
+
+async def test_publish_report_pushes_a_branch_without_touching_the_work_tree(repo):
+    work, bare = repo
+    gm = GitManager(work, "origin", "main")
+    await gm.setup()
+    (work / "app" / "main.py").write_text("uncommitted\n", encoding="utf-8")
+    head = git(work, "rev-parse", "HEAD")
+    sha = await gm.publish_report({"RUN_REPORT.md": b"# r1\n", "STATUS.md": b"s\n"},
+                                  "forgeline-run-report", "report(r1): gate")
+    assert sha and git(bare, "rev-parse", "refs/heads/forgeline-run-report") == sha
+    assert git(bare, "ls-tree", "--name-only", sha).split() == ["RUN_REPORT.md", "STATUS.md"]
+    # target branch, HEAD, index and working tree untouched
+    assert git(work, "rev-parse", "HEAD") == head == git(bare, "rev-parse", "refs/heads/main")
+    assert git(work, "status", "--porcelain").strip() == "M app/main.py"
+    assert (work / "app" / "main.py").read_text(encoding="utf-8") == "uncommitted\n"
+    # unchanged content is not committed again; new content continues the branch
+    assert await gm.publish_report({"RUN_REPORT.md": b"# r1\n", "STATUS.md": b"s\n"},
+                                   "forgeline-run-report", "again") is None
+    sha2 = await gm.publish_report({"RUN_REPORT.md": b"# r2\n"}, "forgeline-run-report", "end")
+    assert git(bare, "rev-parse", f"{sha2}^") == sha
+    with pytest.raises(GitError):
+        await gm.publish_report({"a": b"x"}, "main", "never")
+
+
+def test_report_files_scrub_secrets_and_proxy_keys(tmp_path):
+    from backend.core.run_report import export_bundle, report_files
+    from backend.models import RunState
+    from tests.conftest import make_settings
+    s = make_settings(UPSTREAM_API_KEY="nvapi-SECRET123456", REPORT_MAX_BYTES=60)
+    f = tmp_path / ".factory"
+    (f / "venv").mkdir(parents=True)
+    (f / "venv" / "big.bin").write_bytes(b"x" * 10)
+    (f / "events.jsonl").write_text("".join(f'{{"n": {i}, "k": "nvapi-SECRET123456"}}\n'
+                                            for i in range(20)), encoding="utf-8")
+    (f / "ledger.jsonl").write_text('{"key": "fl-T-01-abcdef1234"}\n', encoding="utf-8")
+    st = RunState(run_id="r1", repo=str(tmp_path), feature="Add `x`",
+                  human_inputs=[{"at": "t", "kind": "restart", "summary": "resumed"}])
+    files = report_files(st, f, s, status="# status")
+    joined = b"".join(files.values())
+    assert b"SECRET" not in joined and b"abcdef1234" not in joined
+    assert len(files["events.jsonl"]) <= 60 and files["events.jsonl"].startswith(b'{"n"')
+    report = files["RUN_REPORT.md"].decode()
+    assert "# ForgeLine run `r1`" in report and "**restart**: resumed" in report
+    import io, zipfile
+    names = zipfile.ZipFile(io.BytesIO(export_bundle(f, s))).namelist()
+    assert "events.jsonl" in names and not any(n.startswith("venv/") for n in names)

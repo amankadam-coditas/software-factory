@@ -62,6 +62,8 @@ class Settings(BaseSettings):
     GIT_REMOTE: str = "origin"
     AUTO_PUSH: bool = True
     GIT_TIMEOUT_SEC: int = 120
+    REPORT_BRANCH: str = "forgeline-run-report"   # run trail pushed here; empty disables it
+    REPORT_MAX_BYTES: int = 2_000_000             # per log file on the report branch
 
     # Tests
     INSTALL_TIMEOUT_SEC: int = 300

@@ -8,6 +8,7 @@
                                             listens for change requests until the freeze
   resume --repo PATH                        continue from .factory/state.json
   cr --repo PATH (--text TEXT | --file FILE) drop a change request into the inbox
+  export --repo PATH --out FILE.zip         bundle .factory/ (reports, logs, ledger) for judges
   probe                                     probe configured models
 """
 from __future__ import annotations
@@ -142,6 +143,24 @@ def _cmd_cr(args) -> int:
     return 0
 
 
+def _cmd_export(args) -> int:
+    from backend.config import get_settings
+    from backend.core.run_report import export_bundle
+
+    factory = Path(args.repo).resolve() / ".factory"
+    if not factory.is_dir():
+        print(f"no run files in {factory}", file=sys.stderr)
+        return 2
+    out = Path(args.out).resolve()
+    if factory in out.parents:
+        print("write the bundle outside .factory/", file=sys.stderr)
+        return 2
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(export_bundle(factory, get_settings()))
+    print(f"run bundle written: {out}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="run_factory")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -164,6 +183,9 @@ def main(argv: list[str] | None = None) -> int:
     src = c.add_mutually_exclusive_group(required=True)
     src.add_argument("--text")
     src.add_argument("--file")
+    ex = sub.add_parser("export")
+    ex.add_argument("--repo", required=True)
+    ex.add_argument("--out", required=True, help="zip file to write")
     sub.add_parser("probe")
     args = p.parse_args(argv)
     if args.cmd == "probe":
@@ -178,6 +200,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_run(args, resume=True)
     if args.cmd == "cr":
         return _cmd_cr(args)
+    if args.cmd == "export":
+        return _cmd_export(args)
     return 2
 
 

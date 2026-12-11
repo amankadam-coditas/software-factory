@@ -21,6 +21,7 @@ from .config import Settings
 from .models import Event, utcnow
 from .projects import (ProjectRegistry, describe, pick_folder, project_id, repo_name_from_url,
                        valid_clone_url, validate_repo)
+from .adapters.telemetry import TelemetryReporter, status_text
 from .proxy.ledger import Ledger
 from .history import read_history, read_usage
 from .proxy.llm_proxy import KeyRegistry, ProxyService, build_router
@@ -257,6 +258,15 @@ def create_app(ctx: AppContext) -> FastAPI:
             "freeze_at": freeze.isoformat() if freeze else None}
         data["budget"] = {"max_usd": s.MAX_RUN_BUDGET_USD, "reserve_usd": s.RESERVE_FOR_CR_USD}
         tel = ctx.extras.get("telemetry")
+        # The status block exactly as the factory reports it (same code as telemetry).
+        data["status_text"] = None
+        if st is not None:
+            try:
+                rep = tel if isinstance(tel, TelemetryReporter) else TelemetryReporter(
+                    s, ctx.factory_dir, None, ctx.ledger, lambda: st, governor=gov)
+                data["status_text"] = status_text(rep.snapshot(st))
+            except Exception:  # noqa: BLE001 - the state endpoint must not fail on this
+                pass
         data["telemetry"] = {"configured": bool(s.TELEMETRY_URL),
                              "last_status": getattr(tel, "last_status", None),
                              "last_sent_at": getattr(tel, "last_sent_at", None)}

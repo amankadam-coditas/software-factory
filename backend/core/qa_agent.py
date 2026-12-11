@@ -459,6 +459,14 @@ async def run_qa(state: RunState, *, git: GitManager, settings: Settings, scout:
         return write_report()
 
     report.tests_kept = sorted(final.passed)
+    # The fix and the tests land as separate commits, fix first, so each is green on its own
+    # (the fix passed the original suite without the new tests) and either can be reverted.
+    fix_files = [f for f in await git.changed_files(head0) if f not in qa_files]
+    if report.builder_fix == "applied" and fix_files:
+        fsha = await git.commit("fix(QA-FIX): fix defects found by the independent QA tests",
+                                paths=fix_files)
+        report.fix_commit_sha = fsha
+        state.commits.append(fsha)
     sha = await git.commit(f"test(factory): independent QA tests for {slug.replace('_', ' ')}")
     for f in surviving:
         try:

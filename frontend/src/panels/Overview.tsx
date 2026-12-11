@@ -80,6 +80,21 @@ export function Overview({ cr, ctl, onView, onOpenTask }: { cr: ReturnType<typeo
         <Kpi label="Regressions" loaded={loaded} tone={reg > 0 ? "bad" : undefined}>{num(reg, tests.ran)}</Kpi>
       </Card>
 
+      {st?.status_text && (
+        <Card>
+          <CardHeader title="Status report">
+            <span className="text-caption text-muted-foreground">
+              {st.telemetry?.configured
+                ? st.telemetry.last_sent_at ? `Last sent ${ago(st.telemetry.last_sent_at, now)}` : "Not sent yet"
+                : "Telemetry endpoint not set; written to .factory/STATUS.md"}
+            </span>
+          </CardHeader>
+          <CardContent>
+            <pre className="overflow-x-auto whitespace-pre font-mono text-label leading-relaxed">{st.status_text}</pre>
+          </CardContent>
+        </Card>
+      )}
+
       <TasksCard tasks={st?.tasks} loaded={loaded} limit={8} onOpen={onOpenTask} />
       {(st?.tasks?.length ?? 0) > 8 && <div className="-mt-2 flex justify-end"><Button variant="ghost" size="sm" onClick={() => onView("tasks")}>View all tasks</Button></div>}
 

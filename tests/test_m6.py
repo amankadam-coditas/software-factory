@@ -412,6 +412,11 @@ async def test_qa_fix_round_fixes_code_and_ships_tests_and_fix(harness):
     rep = await real_run_qa(st, git=git_, settings=h.settings, scout=scout)
     assert rep.committed_sha and rep.builder_fix == "shipped"
     assert not rep.tests_dropped and not rep.known_gaps and not st.known_gaps
+    # fix and tests are separate commits, fix first; the fix commit holds no test file
+    assert rep.fix_commit_sha and remote_log(h.bare)[:2] == [
+        "test(factory): independent QA tests for add multiply a b to calc ops py",
+        "fix(QA-FIX): fix defects found by the independent QA tests"]
+    assert git(h.work, "show", "--name-only", "--format=", rep.fix_commit_sha).split() == ["calc/ops.py"]
     assert "def power" in (h.work / "calc" / "ops.py").read_text(encoding="utf-8")
     assert git(h.work, "status", "--porcelain") == ""
 

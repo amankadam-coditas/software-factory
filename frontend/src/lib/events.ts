@@ -9,7 +9,7 @@ export const EVENT_TYPES = [
   "plan_ready", "plan_rejected", "delta_plan_ready", "replan_failed",
   // tasks and git
   "task_status", "task_failed_check", "task_interrupted", "rollback", "test_run",
-  "commit", "push", "reset", "qa_started", "qa_test_dropped", "qa_fix_round", "qa_known_gaps", "tests_required", "qa_report", "gate_fix", "gate_report",
+  "commit", "push", "reset", "report_published", "qa_started", "qa_test_dropped", "qa_fix_round", "qa_known_gaps", "tests_required", "qa_report", "gate_fix", "gate_report",
   // change requests and humans
   "cr_received", "cr_duplicate", "cr_planning", "cr_absorbed", "cr_waiting", "cr_deferred", "cr_failed",
   "escalation_requested", "escalation_resolved", "human_input",
@@ -107,6 +107,7 @@ function describe(type: string, d: Record<string, any>): Omit<FactoryEvent, keyo
     case "commit": return m(`Committed ${short(d.sha)} ${firstLine(d.message, 100)}`, "ok");
     case "push": return m(`Pushed ${short(d.sha)}${d.attempt > 1 ? ` (attempt ${d.attempt})` : ""}`, "ok");
     case "reset": return m(`Reset to ${short(d.sha)}`, "warn");
+    case "report_published": return m(`Run report ${d.pushed ? "pushed" : "written"} to ${d.branch} (${short(d.sha)})`, "info");
     case "qa_started": return m(`QA round ${d.round} started on ${plural(d.files?.length ?? 0, "file")}`, "info", d.files?.length ? d.files.join("\n") : undefined);
     case "qa_test_dropped": return m(`QA dropped ${d.tests?.length ? plural(d.tests.length, "test") + " in " : ""}${shortPath(String(d.file ?? "?"))}`, "warn", d.reason);
     case "qa_fix_round": return m(`QA fix round ${d.round}: ${d.failing_before ?? 0} → ${d.failing_after ?? 0} failing${d.kept ? ", kept" : ", rolled back"}`, d.kept ? "ok" : "warn");

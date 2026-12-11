@@ -269,6 +269,7 @@ class QAReport(BaseModel):
     triage: str = ""                              # what happened to the failures
     builder_fix: str = "not needed"               # not needed | shipped | rolled_back | skipped
     committed_sha: str | None = None
+    fix_commit_sha: str | None = None             # the QA fix, committed before the tests
     pushed: bool = False
     skipped_reason: str | None = None
     notes: list[str] = []

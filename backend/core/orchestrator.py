@@ -25,12 +25,12 @@ from typing import Any, Awaitable, Callable
 
 from ..adapters.change_request import ChangeRequestQueue
 from ..adapters.skills import CompiledStandards, load_standards
-from ..adapters.telemetry import NullTelemetry, TelemetryReporter
+from ..adapters.telemetry import NullTelemetry, TelemetryReporter, status_text
 from ..config import Settings
 from ..models import (ChangeRequest, DeadlinePhase, Event, Plan, RunState, ScoutResult, Stage,
                       Task, utcnow)
 from ..state_store import StateStore
-from . import builder, gate, planner, qa_agent
+from . import builder, gate, planner, qa_agent, run_report
 from .deadline import DeadlineGovernor
 from .escalation import EscalationManager
 from .git_manager import GitError, GitManager, PushFailed, is_test_file
@@ -84,6 +84,26 @@ class Orchestrator:
         self._interrupt_cr: str | None = None
         self._lockdown = False
         self._deferred_crs: set[str] = set()
+        self.git.trailer_source = self._commit_trailers
+
+    def _commit_trailers(self) -> dict[str, str]:
+        """Run-level facts stamped on every factory commit, so the fork itself carries the
+        trail: which run, which station, test totals, spend so far and human inputs."""
+        st = self.state
+        if st is None:
+            return {}
+        out = {"Factory-Run": st.run_id, "Factory-Stage": st.stage}
+        total = st.tests_current_passed + st.tests_current_failed
+        if total:
+            out["Factory-Tests"] = f"{st.tests_current_passed}/{total} passing"
+        if self.ledger is not None:
+            t = self.ledger.totals()
+            out["Factory-Tokens"] = str(t.total_tokens)
+            out["Factory-Cost-USD"] = f"{t.cost_usd:.4f}"
+            if t.last_model:
+                out["Factory-Model"] = t.last_model
+        out["Factory-Human-Inputs"] = str(st.human_interventions)
+        return out
 
     # ---- plumbing ----------------------------------------------------------------
     def emit(self, type_: str, **data: Any) -> None:
@@ -248,6 +268,7 @@ class Orchestrator:
     # ---- the state machine ---------------------------------------------------------
     async def _drive(self) -> None:
         await self._drive_inner()
+        await self._publish_report("run end")
         # Guaranteed delivery of the final snapshot: the trigger loop is already cancelled.
         await self.telemetry.send("run_end")
 
@@ -628,12 +649,35 @@ class Orchestrator:
                 rep2 = None
             self.set_stage(Stage.GATE)
             self.checkpoint()
+            await self._publish_report("gate")
             if (rep2 is not None and rep2.needs_tests and not _retest
                     and st.qa_rounds < self.settings.QA_MAX_ROUNDS
                     and self.governor.may_start("qa")):
                 self.emit("tests_required", qa_rounds=st.qa_rounds)
                 st.qa_head = None
                 await self._qa_and_gate(_retest=True)
+
+    async def _publish_report(self, reason: str) -> None:
+        """Push RUN_REPORT.md and the run's artifacts to REPORT_BRANCH, so the fork carries
+        the trail. Best effort: a failure is logged and never affects the run."""
+        st = self.state
+        branch = self.settings.REPORT_BRANCH.strip()
+        if st is None or not branch:
+            return
+        try:
+            tel = TelemetryReporter(self.settings, self.factory, None, self.ledger,
+                                    lambda: st, governor=self.governor)
+            snap = tel.snapshot(st)
+            tel.write_status_file(snap)
+            files = run_report.report_files(
+                st, self.factory, self.settings, status=status_text(snap),
+                totals=self.ledger.totals() if self.ledger is not None else None)
+            await self.git.publish_report(files, branch,
+                                          f"report({st.run_id}): {reason}, stage {st.stage}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            self.emit("error", where="report", message=f"{type(e).__name__}: {e}"[:300])
 
     async def _stage_failed(self, where: str, exc: Exception, head: str) -> None:
         self.emit("error", where=where, message=f"{type(exc).__name__}: {exc}",
@@ -784,7 +828,11 @@ class Orchestrator:
         title = " ".join(task.title.split())[:72]
         changed = await self.git.changed_files(task.base_sha or st.base_commit_sha or "HEAD")
         try:
-            sha = await self.git.commit(f"{prefix}({task.id}): {title}")
+            extra = {"Factory-Model": task.model} if task.model else {}
+            if self.ledger is not None:
+                u = self.ledger.task_usage(task.id)
+                extra["Factory-Task-Tokens"] = str(getattr(u, "total_tokens", 0) or 0)
+            sha = await self.git.commit(f"{prefix}({task.id}): {title}", trailers=extra)
         except GitError as e:
             # Nothing to commit should be caught by the diff guard; never ship silently.
             task.notes.append(f"commit failed: {e}")

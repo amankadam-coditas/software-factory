@@ -78,6 +78,18 @@ async def test_state_reports_deadline_budget_telemetry_and_open_escalations(tmp_
     assert res.response == "postgres" and not res.auto_resolved
 
 
+async def test_state_carries_the_status_block(tmp_path):
+    from backend.models import RunState
+    ctx = build_context(make_settings(TEAM_NAME="grid"), tmp_path / ".factory")
+    async with client_for(ctx) as c:
+        assert (await c.get("/api/state")).json()["status_text"] is None
+        ctx.store.save(RunState(run_id="r1", repo=str(tmp_path), feature="f", stage="BUILD",
+                                commits=["a", "b"]))
+        text = (await c.get("/api/state")).json()["status_text"]
+    assert text.startswith("# status \u00b7 team grid") and "station:   build" in text
+    assert "commits:   2 so far" in text
+
+
 async def test_state_reports_the_last_test_run_or_none(tmp_path):
     from backend.models import Event
     ctx = build_context(make_settings(), tmp_path / ".factory")
@@ -493,3 +505,15 @@ async def test_clone_a_remote_url_into_a_project(tmp_path):
         bad = await c.post("/api/projects/clone", json={"url": (tmp_path / "nope.git").as_uri(), "parent": str(tmp_path / "ws")})
         assert bad.status_code == 422 and "clone failed" in bad.json()["detail"]
         assert len((await c.get("/api/projects")).json()["projects"]) == 1
+
+
+def test_cli_export_writes_a_bundle_outside_factory(tmp_path, capsys):
+    import zipfile
+    import run_factory
+    (tmp_path / ".factory").mkdir()
+    (tmp_path / ".factory" / "QA_REPORT.json").write_text("{}", encoding="utf-8")
+    out = tmp_path / "out" / "run.zip"
+    assert run_factory.main(["export", "--repo", str(tmp_path), "--out", str(out)]) == 0
+    assert zipfile.ZipFile(out).namelist() == ["QA_REPORT.json"]
+    assert run_factory.main(["export", "--repo", str(tmp_path),
+                             "--out", str(tmp_path / ".factory" / "x.zip")]) == 2
