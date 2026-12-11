@@ -48,6 +48,20 @@ class AgentResult:
     def ok(self) -> bool:
         return self.exit_code == 0 and not self.timed_out and not self.budget_exhausted
 
+    @property
+    def failure_reason(self) -> str:
+        """Why the run failed, from the exit code, error events and stderr. '' when ok."""
+        if self.ok:
+            return ""
+        if self.timed_out:
+            return "timed out"
+        if self.budget_exhausted:
+            return "ran out of its token/turn budget"
+        errs = [str(e.get("error") or e.get("part") or e)[:300] for e in self.events
+                if e.get("type") == "error"]
+        detail = errs[-1] if errs else (self.stderr_tail.strip()[-400:] or self.final_text.strip()[-300:])
+        return f"exited with code {self.exit_code}" + (f": {detail}" if detail else " (no error output)")
+
 
 class AgentRunner:
     def __init__(self, settings: Settings, registry: KeyRegistry,
@@ -139,6 +153,7 @@ class AgentRunner:
             "OPENCODE_DISABLE_SHARE": "1",
             "CI": env.get("CI", "1"),          # keeps test runners non-interactive
             "NO_COLOR": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",    # test runs must not dirty tracked .pyc files
         })
         return env
 
@@ -269,7 +284,8 @@ class AgentRunner:
                 cancelled=cancelled)
             self._event("agent_finished", task=task_id, stage=stage, exit_code=result.exit_code,
                         timed_out=timed_out, budget_exhausted=budget, cancelled=cancelled,
-                        session=sid, duration_s=result.duration_s)
+                        session=sid, duration_s=result.duration_s,
+                        reason=result.failure_reason)
         return result
 
     async def kill_current(self) -> None:

@@ -656,7 +656,12 @@ class Orchestrator:
         a = outcome.agent
         if a.timed_out or a.budget_exhausted:
             why = "timed out" if a.timed_out else "ran out of its token/turn budget"
-            return False, f"The coding agent {why} before finishing.", []
+            return False, (f"The coding agent {why} before finishing. Do not install packages "
+                           "or run the full test suite; write the files first, then run only "
+                           "the task's test targets."), []
+        if not a.ok and not outcome.changed_files:
+            # Failed and produced nothing: report the real reason so the retry can act on it.
+            return False, f"The coding agent {a.failure_reason} and changed no files.", []
         if not outcome.diff_ok:
             return False, "The diff guard rejected the change:\n" + \
                 "\n".join(f"- {v}" for v in outcome.diff_violations), outcome.diff_violations

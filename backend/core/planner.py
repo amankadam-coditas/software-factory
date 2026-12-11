@@ -3,6 +3,7 @@
 (`delta_plan`)."""
 from __future__ import annotations
 
+import copy
 import json
 import re
 from pathlib import Path
@@ -79,7 +80,8 @@ def normalize(out: PlanOutput, origin: str | None = None) -> PlanOutput:
     defaults = Task(id="x", title="x", description="x", target_files=[], test_targets=[])
     for t in out.tasks:
         for f in RUNTIME_FIELDS:
-            setattr(t, f, getattr(defaults, f))
+            # copy: mutable defaults (notes) must never be one list shared by every task
+            setattr(t, f, copy.deepcopy(getattr(defaults, f)))
         t.id = t.id.strip()
         t.target_files = list(dict.fromkeys(_norm_path(p) for p in t.target_files if p.strip()))
         t.test_targets = list(dict.fromkeys(_norm_path(p) for p in t.test_targets if p.strip()))

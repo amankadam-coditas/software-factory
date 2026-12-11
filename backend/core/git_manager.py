@@ -9,6 +9,16 @@ from typing import Callable
 
 from ..models import Event
 
+_JUNK_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox",
+              "node_modules", ".vite", ".vitest", "htmlcov", ".nyc_output"}
+_JUNK_SUFFIXES = (".pyc", ".pyo")
+
+
+def is_junk(path: str) -> bool:
+    """Build and test by-products: never the agent's work, even when the repo tracks them."""
+    parts = PurePosixPath(path.replace("\\", "/")).parts
+    return path.endswith(_JUNK_SUFFIXES) or any(p in _JUNK_DIRS for p in parts)
+
 AUTHOR_NAME = "ForgeLine"
 AUTHOR_EMAIL = "forgeline@localhost"
 PUSH_ATTEMPTS = 3
@@ -186,7 +196,16 @@ class GitManager:
         out = (await self._git("diff", "--no-renames", "--name-only", "-z", since))[1]
         files = {f for f in out.split("\0") if f}
         files.update(await self._untracked())
-        return sorted(f for f in files if not f.startswith(".factory/"))
+        return sorted(f for f in files if not f.startswith(".factory/") and not is_junk(f))
+
+    async def restore_tracked_junk(self) -> list[str]:
+        """Undo changes to tracked build by-products (.pyc and friends) so they are never
+        committed or counted by the diff guard. Returns the restored paths."""
+        out = (await self._git("diff", "--no-renames", "--name-only", "-z", "HEAD"))[1]
+        junk = [f for f in out.split("\0") if f and is_junk(f)]
+        for i in range(0, len(junk), 50):
+            await self._git("checkout", "HEAD", "--", *junk[i:i + 50])
+        return junk
 
     async def diff(self, since: str) -> str:
         """Unified diff of the working tree against `since`, untracked files included."""
@@ -226,6 +245,7 @@ class GitManager:
 
     # ---- mutations -----------------------------------------------------------
     async def commit(self, message: str) -> str:
+        await self.restore_tracked_junk()
         await self._git("add", "-A")
         code, _, _ = await self._git("diff", "--cached", "--quiet", check=False)
         if code == 0:

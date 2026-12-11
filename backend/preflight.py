@@ -129,6 +129,40 @@ def check_budgets(s: Settings) -> Check:
                  f"${s.RESERVE_FOR_CR_USD:.2f} CR reserve")
 
 
+async def check_repo_hygiene(repo: Path) -> Check:
+    """Advisory: tracked build by-products. The diff guard and commit step already ignore
+    them, so this only reports; it never fails the run."""
+    from .core.git_manager import is_junk
+
+    proc = await asyncio.create_subprocess_exec(
+        "git", "ls-files", "-z", cwd=str(repo), stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE, stdin=asyncio.subprocess.DEVNULL)
+    out, _ = await asyncio.wait_for(proc.communicate(), 30)
+    junk = [f for f in out.decode("utf-8", "replace").split("\0") if f and is_junk(f)]
+    if not junk:
+        return Check("repo hygiene", True, "no tracked build artifacts")
+    return Check("repo hygiene", True, f"WARN {len(junk)} tracked build artifact(s), e.g. "
+                 f"{junk[0]}; ignored by the diff guard and never committed by the factory")
+
+
+_PY_MANIFESTS = ("requirements.txt", "requirements-dev.txt", "pyproject.toml", "setup.py",
+                 "setup.cfg", "Pipfile")
+
+
+def check_test_deps(repo: Path) -> Check:
+    """Advisory: a FastAPI/Starlette repo needs httpx for TestClient; flag it before a task
+    burns its timeout installing it."""
+    text = ""
+    for path in repo.rglob("*"):
+        if path.name in _PY_MANIFESTS and not {"node_modules", ".venv", "venv", ".git"} & set(
+                path.relative_to(repo).parts):
+            text += path.read_text(encoding="utf-8", errors="replace").lower() + "\n"
+    if ("fastapi" in text or "starlette" in text) and "httpx" not in text:
+        return Check("test deps", True, "WARN fastapi/starlette is used but httpx (needed by "
+                     "TestClient) is not declared; add it as a dev dependency")
+    return Check("test deps", True, "no missing test dependency detected")
+
+
 # ---- runner ------------------------------------------------------------------------------
 async def _guard(name: str, fn: Callable[[], Awaitable[Check] | Check]) -> Check:
     try:
@@ -148,6 +182,8 @@ async def run_preflight(s: Settings, repo: Path, *, skills_dir: Path | None = No
         _guard("skills", lambda: check_skills(skills_dir)),
         _guard("opencode", lambda: check_opencode(s, opencode_home)),
         _guard("budgets", lambda: check_budgets(s)),
+        _guard("repo hygiene", lambda: check_repo_hygiene(repo)),
+        _guard("test deps", lambda: check_test_deps(repo)),
     ))
 
 
