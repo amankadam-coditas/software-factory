@@ -112,6 +112,7 @@ async def test_answer_counts_as_human_intervention(tmp_path):
     r = await asyncio.wait_for(task, 2)
     assert r.response == "use B" and not r.auto_resolved
     assert st.human_interventions == 1 and st.auto_resolved_escalations == 0
+    assert [h["kind"] for h in st.human_inputs] == ["escalation_answer"]
     assert "human_input" in [e.type for e in store.recent()]
     with pytest.raises(KeyError):
         m.answer(esc.id, "again")
@@ -168,6 +169,71 @@ async def test_payload_has_every_snapshot_field_and_bearer_key(tmp_path, receive
     assert set(TelemetrySnapshot.model_fields) <= set(body)
     assert body["run_id"] == "run-1" and body["human_interventions"] == 2
     assert receiver.auth == ["Bearer k"]
+
+
+def _status_state(tmp_path):
+    from backend.models import Task
+    tasks = [Task(id=f"T-0{i}", title=f"task {i}", description="d", target_files=[],
+                  test_targets=[], status="DONE" if i < 3 else "PENDING") for i in range(1, 8)]
+    tasks[2].title, tasks[2].status = "cleaning costs", "RUNNING"
+    return RunState(run_id="run-1", repo=str(tmp_path), feature="f", stage="VERIFY",
+                    tasks=tasks, current_task_id="T-03", commits=["a"] * 23,
+                    tests_current_passed=14, tests_current_failed=2)
+
+
+async def test_status_text_matches_the_event_shape(tmp_path, receiver):
+    st = _status_state(tmp_path)
+    rep = TelemetryReporter(make_settings(TELEMETRY_URL=receiver.url, TEAM_NAME="agent-grid",
+                                          TELEMETRY_FORMAT="both"), tmp_path, None, None,
+                            lambda: st)
+    assert await rep.send("x")
+    text = receiver.bodies[0]["status_text"].splitlines()
+    assert text[0].startswith("# status \u00b7 team agent-grid \u00b7 ")
+    assert text[1:] == ["task:      3 of 7 \u00b7 cleaning costs", "station:   test",
+                        "tests:     14 of 16 passing", "commits:   23 so far",
+                        "cost:      $0.00 so far", "stuck on:  nothing"]
+    assert (tmp_path / "STATUS.md").read_text(encoding="utf-8").startswith("# status")
+
+
+async def test_field_map_selects_renames_and_adds_static_fields(tmp_path, receiver):
+    st = _status_state(tmp_path)
+    s = make_settings(TELEMETRY_URL=receiver.url, TEAM_NAME="t1",
+                      TELEMETRY_FIELD_MAP={"team": "team_id", "station": "stage",
+                                           "commits_count": "commits"},
+                      TELEMETRY_STATIC_FIELDS={"event": "buildathon"})
+    rep = TelemetryReporter(s, tmp_path, None, None, lambda: st)
+    assert await rep.send("x")
+    assert receiver.bodies[0] == {"team_id": "t1", "stage": "test", "commits": 23,
+                                  "event": "buildathon"}
+
+
+def test_stuck_on_prefers_waiting_then_retries_then_gaps(tmp_path):
+    from backend.adapters.telemetry import stuck_on
+    st = _status_state(tmp_path)
+    assert stuck_on(st) == "nothing"
+    st.known_gaps = [{"id": "t::a", "reason": "x"}]
+    assert "spec test" in stuck_on(st)
+    st.tasks[2].retries, st.tasks[2].notes = 1, ["typecheck failed"]
+    assert stuck_on(st).startswith("T-03 on fix retry 1: typecheck failed")
+    st.stage = "WAITING_FOR_HUMAN"
+    assert stuck_on(st) == "waiting for a human answer"
+
+
+async def test_status_text_format_posts_plain_text(tmp_path):
+    import httpx
+    seen = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen["ct"], seen["body"] = req.headers["content-type"], req.content.decode()
+        return httpx.Response(200)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    st = _status_state(tmp_path)
+    rep = TelemetryReporter(make_settings(TELEMETRY_URL="http://t.test/s",
+                                          TELEMETRY_FORMAT="status_text"), tmp_path, None, None,
+                            lambda: st, client=client)
+    assert await rep.send("x")
+    assert seen["ct"].startswith("text/plain") and "stuck on:  nothing" in seen["body"]
+    await client.aclose()
 
 
 async def test_failing_endpoint_fills_outbox_and_later_success_drains_it(tmp_path, receiver):
@@ -332,3 +398,123 @@ async def test_qa_reverts_files_outside_its_allowed_names(harness):
     assert rep.committed_sha and (h.work / "calc" / "ops.py").read_text(encoding="utf-8") == ops_with("multiply")
     assert not (h.work / "tests" / "test_add_more.py").exists()
     assert any("reverted" in n for n in rep.notes)
+
+
+async def test_qa_fix_round_fixes_code_and_ships_tests_and_fix(harness):
+    h = harness
+    git_, scout, st = await _prepared(h)
+    path = f"tests/test_forgeline_{qa_agent.slugify(st.feature)}.py"
+    tests = ("from calc.ops import multiply\n\n\ndef test_ok():\n    assert multiply(2, 2) == 4\n\n\n"
+             "def test_power():\n    from calc.ops import power\n    assert power(2, 3) == 8\n")
+    h.set_script([{"writes": {path: tests}},                                  # author
+                  {"text": '{"test_wrong": [], "code_wrong": ["test_power"]}'},  # triage
+                  {"writes": {"calc/ops.py": ops_with("multiply", "power")}}])   # fix round 1
+    rep = await real_run_qa(st, git=git_, settings=h.settings, scout=scout)
+    assert rep.committed_sha and rep.builder_fix == "shipped"
+    assert not rep.tests_dropped and not rep.known_gaps and not st.known_gaps
+    assert "def power" in (h.work / "calc" / "ops.py").read_text(encoding="utf-8")
+    assert git(h.work, "status", "--porcelain") == ""
+
+
+async def test_qa_fix_round_that_breaks_a_test_is_rolled_back_and_gap_recorded(harness):
+    h = harness
+    git_, scout, st = await _prepared(h)
+    path = f"tests/test_forgeline_{qa_agent.slugify(st.feature)}.py"
+    tests = ("from calc.ops import multiply\n\n\ndef test_ok():\n    assert multiply(2, 2) == 4\n\n\n"
+             "def test_power():\n    from calc.ops import power\n    assert power(2, 3) == 8\n")
+    broken = ops_with("power").replace("def add", "def add_removed")   # fixes power, breaks add
+    h.set_script([{"writes": {path: tests}},
+                  {"text": '{"test_wrong": []}'},
+                  {"writes": {"calc/ops.py": broken}}])
+    rep = await real_run_qa(st, git=git_, settings=h.settings, scout=scout)
+    assert rep.committed_sha and rep.builder_fix == "not needed"
+    assert any("rolled back" in n for n in rep.notes)
+    assert [g["id"] for g in rep.known_gaps] == [f"{path}::test_power"]
+    assert st.known_gaps == rep.known_gaps
+    assert (h.work / "calc" / "ops.py").read_text(encoding="utf-8") == ops_with("multiply")
+
+
+# ---- pack-driven checks -------------------------------------------------------------------
+PACK_MD = '''# Potato login
+
+- Every new route must be wrapped in `PotatoGuard`.
+
+```forgeline-checks
+- id: potato-login
+  kind: require_pattern
+  area: auth
+  files: "frontend/src/**/*.{tsx,jsx}"
+  when: "<Route\\\\b"
+  pattern: "PotatoGuard"
+  message: "New routes must be wrapped in PotatoGuard"
+- id: sunset-ui
+  kind: forbid_pattern
+  files: "**/*.{tsx,jsx}"
+  pattern: "<(button|input)\\\\b"
+  message: "Use Sunset UI components"
+- id: no-axios
+  kind: forbid_import
+  files: "**/*.ts"
+  pattern: axios
+- id: broken
+  kind: forbid_pattern
+  pattern: "("
+```
+'''
+
+
+def _diff(file: str, lines: list[str]) -> str:
+    body = "".join(f"+{ln}\n" for ln in lines)
+    return f"diff --git a/{file} b/{file}\n--- /dev/null\n+++ b/{file}\n@@ -0,0 +1,{len(lines)} @@\n{body}"
+
+
+def test_pack_checks_load_from_nested_skill_folders(tmp_path):
+    (tmp_path / "potato-auth").mkdir()
+    (tmp_path / "potato-auth" / "SKILL.md").write_text(PACK_MD, encoding="utf-8")
+    (tmp_path / "_ignored").mkdir()
+    (tmp_path / "_ignored" / "x.md").write_text("- Always use foo.\n", encoding="utf-8")
+    std = load_standards(tmp_path)
+    assert [c.id for c in std.checks] == ["potato-login", "sunset-ui", "no-axios"]
+    assert any("check 4 skipped" in w for w in std.warnings)       # bad regex, not fatal
+    assert any("PotatoGuard" in r.text for r in std.rules)
+    assert not any("foo" in r.text for r in std.rules)
+
+
+def test_pack_checks_find_violations(tmp_path):
+    from backend.adapters.skills import run_checks
+    (tmp_path / "SKILL.md").write_text(PACK_MD, encoding="utf-8")
+    std = load_standards(tmp_path)
+    app = "frontend/src/pages/App.tsx"
+    (tmp_path / "frontend/src/pages").mkdir(parents=True)
+    lines = ["export const A = () => <Route path='/p' element={<P/>} />", "<button>x</button>"]
+    (tmp_path / app).write_text("\n".join(lines), encoding="utf-8")
+    api = "frontend/src/api.ts"
+    (tmp_path / api).write_text("import axios from 'axios'\n", encoding="utf-8")
+    diff = _diff(app, lines) + _diff(api, ["import axios from 'axios'"])
+    found = {(f.rule_id, f.file, f.line) for f in run_checks(diff, tmp_path, make_settings(), std)}
+    assert found == {("potato-login", app, 1), ("sunset-ui", app, 2), ("no-axios", api, 1)}
+    # guarded route passes; a file without a route is not asked for the guard
+    ok = ["export const A = () => <PotatoGuard><Route path='/p' /></PotatoGuard>"]
+    (tmp_path / app).write_text(ok[0], encoding="utf-8")
+    other = "frontend/src/util.tsx"
+    found2 = {f.rule_id for f in run_checks(_diff(app, ok) + _diff(other, ["export const x = 1"]),
+                                            tmp_path, make_settings(), std)}
+    assert found2 == set()
+
+
+async def test_gate_flags_a_feature_shipped_without_tests(harness):
+    from backend.models import Task
+    h = harness
+    git_, scout, st = await _prepared(h)
+    st.tasks = [Task(id="T-01", title="multiply", description="d", target_files=["calc/ops.py"],
+                     test_targets=[], status="DONE")]
+    rep = await final_gate(st, git=git_, settings=h.settings, scout=scout,
+                           standards=CompiledStandards())
+    assert rep.needs_tests
+    assert any(f["rule_id"] == "testing-required" and f["severity"] == "BLOCKER"
+               for f in rep.findings)
+    git_.register_factory_test("tests/test_multiply.py")
+    rep2 = await final_gate(st, git=git_, settings=h.settings, scout=scout,
+                            standards=CompiledStandards())
+    assert not rep2.needs_tests and not any(f["rule_id"] == "testing-required"
+                                            for f in rep2.findings)

@@ -198,7 +198,7 @@ async def final_gate(state: RunState, *, git: GitManager, settings: Settings, sc
 
     # 3 + 4. deterministic standards checks and the added-lines scan
     def deterministic() -> tuple[list[Finding], list[Finding]]:
-        return run_checks(diff, repo, settings), scan_added(diff)
+        return run_checks(diff, repo, settings, standards), scan_added(diff)
 
     checks, scans = deterministic()
     _record(report, checks, "standards_check")
@@ -249,6 +249,16 @@ async def final_gate(state: RunState, *, git: GitManager, settings: Settings, sc
         else:
             report.notes.append("blockers found but no fix was allowed (deadline, credit reserve "
                                 "or CR reserve)")
+
+    # 7. every change has tests: a shipped feature with no factory-written test is a finding,
+    # and the orchestrator answers it with another QA round while time allows. The feature
+    # itself is never reverted for this.
+    shipped = [t for t in state.tasks if t.status == "DONE" and t.kind == "feature"]
+    if shipped and not git.factory_tests:
+        report.needs_tests = True
+        report.findings.append({"rule_id": "testing-required", "file": "", "line": 0,
+                                "severity": "BLOCKER", "source": "gate",
+                                "message": "the change shipped without any new test"})
 
     # 6. HEAD pushed, report written
     report.head = await git.head()

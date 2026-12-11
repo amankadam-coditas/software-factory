@@ -40,7 +40,7 @@ Fill in at least:
 | `MAX_RUN_BUDGET_USD`, `RESERVE_FOR_CR_USD` | Spend cap and the part held back for change requests (reserve must be lower) |
 | `DARK_FACTORY_MODE` | `true`: escalations auto-resolve to their default; `false`: wait for a human answer |
 
-Optional standards checks: `AUTH_DEPENDENCY_NAME`, `UI_LIBRARY_IMPORT`, `BRAND_TOKENS_ONLY`. Put the event's standards pack in `skills/` (see `skills/_sample_pack/standards.md`).
+Optional standards checks: `AUTH_DEPENDENCY_NAME`, `UI_LIBRARY_IMPORT`, `BRAND_TOKENS_ONLY`. Put the event's standards pack in `skills/` (see `skills/_sample_pack/standards.md`); nested skill folders are read too. To make a rule executable, add a ```` ```forgeline-checks ```` YAML block to any pack Markdown file (format in the sample pack); `preflight` shows how many checks compiled.
 
 ## 3. Check everything before the run
 

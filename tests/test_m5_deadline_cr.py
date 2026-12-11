@@ -66,6 +66,28 @@ def test_no_freeze_is_always_normal():
     assert g.max_fix_retries(2) == 2
 
 
+def test_thresholds_come_from_settings():
+    from backend.config import Settings
+    s = Settings(_env_file=None, CODE_FREEZE_AT=T0 + timedelta(minutes=60), SAFETY_MARGIN_MIN=0,
+                 LEAN_MIN=40, WRAP_UP_MIN=20, LOCKDOWN_MIN=5)
+    clock = Clock(T0)
+    g = DeadlineGovernor.from_settings(s, clock)
+    clock.t = T0 + timedelta(minutes=19)            # 41 min left
+    assert g.phase() == DeadlinePhase.NORMAL
+    clock.t = T0 + timedelta(minutes=21)            # 39 min left
+    assert g.phase() == DeadlinePhase.LEAN
+    clock.t = T0 + timedelta(minutes=41)            # 19 min left
+    assert g.phase() == DeadlinePhase.WRAP_UP
+    clock.t = T0 + timedelta(minutes=56)            # 4 min left
+    assert g.phase() == DeadlinePhase.LOCKDOWN
+
+
+def test_thresholds_out_of_order_rejected():
+    with pytest.raises(ValueError):
+        DeadlineGovernor(None, 5, 20, True, lambda: T0, lean_min=10, wrap_up_min=15,
+                         lockdown_min=8)
+
+
 def test_naive_freeze_rejected():
     with pytest.raises(ValueError):
         DeadlineGovernor(datetime(2026, 12, 12, 10, 0), 5, 20, True)

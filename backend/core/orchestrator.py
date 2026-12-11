@@ -28,7 +28,7 @@ from ..adapters.skills import CompiledStandards, load_standards
 from ..adapters.telemetry import NullTelemetry, TelemetryReporter
 from ..config import Settings
 from ..models import (ChangeRequest, DeadlinePhase, Event, Plan, RunState, ScoutResult, Stage,
-                      Task)
+                      Task, utcnow)
 from ..state_store import StateStore
 from . import builder, gate, planner, qa_agent
 from .deadline import DeadlineGovernor
@@ -129,6 +129,11 @@ class Orchestrator:
         self.state = st
         if self.ledger is not None:
             self.ledger.begin_run(st.started_at)
+        # A resume is an operator restart: a human input, logged and reported like any other.
+        st.human_interventions += 1
+        st.human_inputs.append({"at": utcnow().isoformat(), "kind": "restart",
+                                "summary": f"run resumed by the operator at stage {st.stage}"})
+        self.emit("human_input", kind="restart", stage=st.stage)
         if st.change_requests:
             self.crs.restore(st.change_requests)
         if self.crs.all():
@@ -162,6 +167,10 @@ class Orchestrator:
         st = self.state
         if st is None:
             return
+        if cr.operator_relayed and not any(h.get("ref") == cr.id for h in st.human_inputs):
+            st.human_inputs.append({"at": utcnow().isoformat(), "kind": "operator_relayed_cr",
+                                    "ref": cr.id, "summary": cr.text[:200]})
+            self.emit("human_input", kind="operator_relayed_cr", cr=cr.id)
         self.checkpoint()
         job = self._task_job
         if job is None or job.done() or self._task_started is None:
@@ -580,7 +589,7 @@ class Orchestrator:
         self.checkpoint()
 
     # ---- QA and gate -----------------------------------------------------------------------
-    async def _qa_and_gate(self) -> None:
+    async def _qa_and_gate(self, _retest: bool = False) -> None:
         """Independent tests, then the final gate. Neither may leave HEAD red: a crash in
         either one is recorded and the green HEAD stands."""
         st = self.state
@@ -616,8 +625,15 @@ class Orchestrator:
                 raise
             except Exception as e:  # noqa: BLE001
                 await self._stage_failed("GATE", e, head)
+                rep2 = None
             self.set_stage(Stage.GATE)
             self.checkpoint()
+            if (rep2 is not None and rep2.needs_tests and not _retest
+                    and st.qa_rounds < self.settings.QA_MAX_ROUNDS
+                    and self.governor.may_start("qa")):
+                self.emit("tests_required", qa_rounds=st.qa_rounds)
+                st.qa_head = None
+                await self._qa_and_gate(_retest=True)
 
     async def _stage_failed(self, where: str, exc: Exception, head: str) -> None:
         self.emit("error", where=where, message=f"{type(exc).__name__}: {exc}",

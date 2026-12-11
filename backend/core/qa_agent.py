@@ -212,6 +212,36 @@ async def _run_qa_tests(files_by_stack: dict[str, list[str]], scout: ScoutResult
     return out
 
 
+async def _snapshot_source(git: GitManager, head0: str, qa_files: set[str]) -> dict[str, bytes]:
+    """Contents of the non-QA files changed since `head0`, so a fix round can be undone
+    without touching earlier rounds or the QA tests."""
+    snap: dict[str, bytes] = {}
+    for f in await git.changed_files(head0):
+        if f in qa_files:
+            continue
+        try:
+            snap[f] = (git.repo / f).read_bytes()
+        except OSError:
+            pass
+    return snap
+
+
+async def _restore_source(git: GitManager, head0: str, qa_files: set[str],
+                          snap: dict[str, bytes]) -> None:
+    """Put every non-QA file back as it was in `snap` (or at `head0` when not in it)."""
+    for f in await git.changed_files(head0):
+        if f in qa_files:
+            continue
+        if f in snap:
+            (git.repo / f).write_bytes(snap[f])
+        else:
+            await git.discard([f])
+    for f, data in snap.items():
+        if not (git.repo / f).exists():
+            (git.repo / f).parent.mkdir(parents=True, exist_ok=True)
+            (git.repo / f).write_bytes(data)
+
+
 def _failing_ids(o: _Outcome) -> list[str]:
     return [r.id for rs in o.failing.values() for r in rs]
 
@@ -266,7 +296,10 @@ async def run_qa(state: RunState, *, git: GitManager, settings: Settings, scout:
         files_by_stack[root] = mine + [qa_file_for(st, slug, round_no, repo)]
     allowed = [f for fs in files_by_stack.values() for f in fs]
     qa_files = set(allowed)
-    prompt = render("qa_author.md", spec=spec[:14000], tokens=tokens,
+    auth_rules = [r.text for r in (standards.rules if standards else []) if r.area == "auth"]
+    auth_rules += [c.message or c.pattern for c in (standards.checks if standards else [])
+                   if c.area == "auth"]
+    prompt = render("qa_author.md", spec=spec[:14000], tokens=tokens, auth_rules=auth_rules[:8],
                     conventions=conventions_section(repo), changed=source[:60], files=allowed,
                     existing=existing)
     log("qa_started", round=round_no, files=allowed)
@@ -295,7 +328,8 @@ async def run_qa(state: RunState, *, git: GitManager, settings: Settings, scout:
     outcome = await _run_qa_tests(by_stack, scout, repo, settings)
     report.tests_written = len(outcome.passed) + len(_failing_ids(outcome))
 
-    # ---- triage: one attempt, then one builder fix --------------------------------------
+    # ---- triage once, then bounded builder fix rounds ---------------------------------------
+    test_wrong: set[str] = set()
     if (outcome.failing or outcome.broken) and may("qa_extra"):
         verdict = await opencode_runner.run_agent(
             render("qa_triage.md", failures=outcome.excerpt or "(see the test files)"),
@@ -306,9 +340,17 @@ async def run_qa(state: RunState, *, git: GitManager, settings: Settings, scout:
         test_wrong = set(map(str, triage.get("test_wrong") or []))
         report.triage = f"test_wrong={sorted(test_wrong)}; code_wrong={triage.get('code_wrong', [])}"
         outcome = await _run_qa_tests(by_stack, scout, repo, settings)
-        code_side = [r for rs in outcome.failing.values() for r in rs if r.id not in test_wrong]
-        if code_side and not outcome.broken and may("qa_extra"):
-            fix = Task(id="QA-FIX", title="Fix defects found by the independent QA tests",
+        rounds = (governor.max_fix_retries(settings.QA_FIX_ROUNDS) if governor is not None
+                  else settings.QA_FIX_ROUNDS)
+        fix_session: str | None = None
+        n_round = 0
+        while n_round < rounds and not outcome.broken and may("qa_extra"):
+            code_side = [r for rs in outcome.failing.values() for r in rs if r.id not in test_wrong]
+            if not code_side:
+                break
+            n_round += 1
+            snapshot = await _snapshot_source(git, head0, qa_files)
+            fix = Task(id=f"QA-FIX-{n_round}", title="Fix defects found by the independent QA tests",
                        description="Independent tests written from the spec fail against the "
                                    "implementation. Fix the implementation, not the tests.",
                        target_files=sorted(set(source)), test_targets=sorted(written),
@@ -316,13 +358,30 @@ async def run_qa(state: RunState, *, git: GitManager, settings: Settings, scout:
                        origin="cr-qa" if state.change_requests else "initial")
             bo = await builder.build_task(fix, state, git=git, settings=settings,
                                           fix_context=outcome.excerpt, standards=standards,
-                                          test_hint=", ".join(written))
+                                          test_hint=", ".join(written), session_id=fix_session)
+            fix_session = bo.agent.session_id or fix_session
             stray_src = [f for f in await git.changed_files(head0)
                          if f not in qa_files and (git.is_original_test(f) or is_test_file(f))]
             if stray_src:
                 await git.discard(stray_src)
-            report.builder_fix = "applied" if bo.agent.ok else "agent failed"
-            outcome = await _run_qa_tests(by_stack, scout, repo, settings)
+            after = await _run_qa_tests(by_stack, scout, repo, settings)
+            left = [r for rs in after.failing.values() for r in rs if r.id not in test_wrong]
+            safe = False
+            if not after.broken and len(left) < len(code_side):
+                check = await verify(fix, scout, git, full=scout.test_strategy == "full",
+                                     since=head0, settings=settings)
+                safe = (not check.regressions and not check.touched_original_tests
+                        and check.typecheck_ok and check.build_ok)
+            log("qa_fix_round", round=n_round, failing_before=len(code_side),
+                failing_after=len(left), kept=safe)
+            if not safe:
+                await _restore_source(git, head0, qa_files, snapshot)
+                report.notes.append(f"QA fix round {n_round} did not help or broke something; "
+                                    "rolled back")
+                outcome = await _run_qa_tests(by_stack, scout, repo, settings)
+                break
+            report.builder_fix = "applied"
+            outcome = after
     elif outcome.failing or outcome.broken:
         report.triage = "no time for triage; failing tests dropped"
 
@@ -331,7 +390,14 @@ async def run_qa(state: RunState, *, git: GitManager, settings: Settings, scout:
         deleted = drop_tests(repo / f, [r.name for r in rs])
         for r in rs:
             report.tests_dropped.append({"id": r.id, "reason": "still failing after triage"})
+            if r.id not in test_wrong:
+                gap = {"id": r.id, "reason": (r.message.splitlines() or ["failing"])[0][:200]}
+                report.known_gaps.append(gap)
+                if gap["id"] not in {g["id"] for g in state.known_gaps}:
+                    state.known_gaps.append(gap)
         log("qa_test_dropped", file=f, tests=[r.id for r in rs], file_deleted=deleted)
+    if report.known_gaps:
+        log("qa_known_gaps", gaps=report.known_gaps)
     for f, why in outcome.broken.items():
         if (repo / f).exists():
             (repo / f).unlink()
@@ -356,7 +422,32 @@ async def run_qa(state: RunState, *, git: GitManager, settings: Settings, scout:
     state.tests_current_passed = verdict_v.run.n_passed
     state.tests_current_failed = verdict_v.run.n_failed
     state.tests_regressions = len(verdict_v.regressions)
-    if final.failing or final.broken or not verdict_v.passed:
+    if (final.failing or final.broken or not verdict_v.passed) and report.builder_fix == "applied":
+        # Keep the tests that pass without the fix rather than losing them all.
+        await _restore_source(git, head0, qa_files, {})
+        report.builder_fix = "rolled_back"
+        report.notes.append("the final verification failed with the builder fix; retried "
+                            "with the fix rolled back")
+        final = await _run_qa_tests({r: [f for f in fs if f in surviving]
+                                     for r, fs in by_stack.items()}, scout, repo, settings)
+        for f, rs in final.failing.items():
+            drop_tests(repo / f, [r.name for r in rs])
+            for r in rs:
+                gap = {"id": r.id, "reason": "fails without the rolled-back fix"}
+                report.tests_dropped.append(gap)
+                report.known_gaps.append(gap)
+                state.known_gaps.append(gap)
+        surviving = [f for f in surviving if (repo / f).exists()]
+        if surviving:
+            final = await _run_qa_tests({r: [f for f in fs if f in surviving]
+                                         for r, fs in by_stack.items()}, scout, repo, settings)
+            verdict_v = await verify(probe.model_copy(update={"test_targets": surviving}), scout,
+                                     git, full=scout.test_strategy == "full", since=head0,
+                                     settings=settings)
+            state.tests_current_passed = verdict_v.run.n_passed
+            state.tests_current_failed = verdict_v.run.n_failed
+            state.tests_regressions = len(verdict_v.regressions)
+    if not surviving or final.failing or final.broken or not verdict_v.passed:
         why = verdict_v.reasons or ["QA tests failed on the final run"]
         report.notes.append(f"final verification failed: {why}")
         for f in surviving:

@@ -21,7 +21,7 @@ from ..models import DeadlinePhase
 WorkKind = Literal["task", "qa", "qa_extra", "compliance_review", "compliance_fix", "cr_task",
                    "gate"]
 
-LEAN_MIN, WRAP_UP_MIN, LOCKDOWN_MIN = 25, 15, 8
+LEAN_MIN, WRAP_UP_MIN, LOCKDOWN_MIN = 25, 15, 8   # defaults; Settings overrides them
 OPTIONAL: frozenset[str] = frozenset({"qa_extra", "compliance_fix"})
 ORDER = [DeadlinePhase.NORMAL, DeadlinePhase.LEAN, DeadlinePhase.WRAP_UP, DeadlinePhase.LOCKDOWN]
 
@@ -33,9 +33,13 @@ def _utcnow() -> datetime:
 class DeadlineGovernor:
     def __init__(self, freeze_at: datetime | None, safety_margin_min: int,
                  reserve_for_cr_min: int, cr_expected: bool,
-                 clock: Callable[[], datetime] = _utcnow) -> None:
+                 clock: Callable[[], datetime] = _utcnow, *, lean_min: int = LEAN_MIN,
+                 wrap_up_min: int = WRAP_UP_MIN, lockdown_min: int = LOCKDOWN_MIN) -> None:
         if freeze_at is not None and freeze_at.tzinfo is None:
             raise ValueError("CODE_FREEZE_AT must carry a timezone offset")
+        if not 0 <= lockdown_min < wrap_up_min < lean_min:
+            raise ValueError("deadline thresholds must satisfy LOCKDOWN_MIN < WRAP_UP_MIN < LEAN_MIN")
+        self.lean_min, self.wrap_up_min, self.lockdown_min = lean_min, wrap_up_min, lockdown_min
         self.freeze_at = freeze_at
         self.safety_margin = timedelta(minutes=safety_margin_min)
         self.reserve_for_cr = timedelta(minutes=reserve_for_cr_min)
@@ -47,7 +51,8 @@ class DeadlineGovernor:
     def from_settings(cls, s: Settings,
                       clock: Callable[[], datetime] = _utcnow) -> "DeadlineGovernor":
         return cls(s.CODE_FREEZE_AT, s.SAFETY_MARGIN_MIN, s.RESERVE_FOR_CR_MIN,
-                   s.CR_EXPECTED, clock)
+                   s.CR_EXPECTED, clock, lean_min=s.LEAN_MIN, wrap_up_min=s.WRAP_UP_MIN,
+                   lockdown_min=s.LOCKDOWN_MIN)
 
     # ---- time -----------------------------------------------------------------
     def _effective_left(self) -> timedelta | None:
@@ -66,11 +71,11 @@ class DeadlineGovernor:
         if left is None:
             return DeadlinePhase.NORMAL
         minutes = left.total_seconds() / 60
-        if minutes <= LOCKDOWN_MIN:
+        if minutes <= self.lockdown_min:
             return DeadlinePhase.LOCKDOWN
-        if minutes <= WRAP_UP_MIN:
+        if minutes <= self.wrap_up_min:
             return DeadlinePhase.WRAP_UP
-        if minutes <= LEAN_MIN:
+        if minutes <= self.lean_min:
             return DeadlinePhase.LEAN
         return DeadlinePhase.NORMAL
 
@@ -79,7 +84,7 @@ class DeadlineGovernor:
         left = self._effective_left()
         if left is None or not self.cr_expected or self.cr_received:
             return False
-        to_wrap_up = left - timedelta(minutes=WRAP_UP_MIN)
+        to_wrap_up = left - timedelta(minutes=self.wrap_up_min)
         return to_wrap_up < self.reserve_for_cr
 
     # ---- decisions --------------------------------------------------------------

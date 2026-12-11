@@ -14,7 +14,7 @@ from typing import Any, Callable
 from pydantic import BaseModel
 
 from ..config import Settings
-from ..models import Escalation, Event, RunState, Stage
+from ..models import Escalation, Event, RunState, Stage, utcnow
 from ..state_store import StateStore
 
 
@@ -85,6 +85,8 @@ class EscalationManager:
             self.history.append(esc)
             if st is not None:
                 st.human_interventions += 1
+                st.human_inputs.append({"at": utcnow().isoformat(), "kind": "escalation_answer",
+                                        "summary": f"{question[:160]} -> {response[:160]}"})
             self._note(f"[HUMAN] {question} -> {response}")
             self._emit("human_input", kind="escalation_answer", id=esc.id, response=response)
             result = EscalationResult(id=esc.id, response=response, auto_resolved=False)

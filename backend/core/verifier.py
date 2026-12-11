@@ -25,6 +25,7 @@ class Verdict(BaseModel):
     touched_original_tests: list[str] = []
     lint_ok: bool = True
     typecheck_ok: bool = True
+    build_ok: bool = True
     error_excerpt: str = ""
     run: TestRun
     flaky: list[str] = []
@@ -181,9 +182,12 @@ async def verify(task: Task | None, scout: ScoutResult, git: GitManager, *, full
 
     lint_ok, _ = await _lint(changed, scout, repo, s)
     typecheck_ok, tc_out = await _typecheck(changed, scout, repo, s)
+    build_ok, build_out = await _build(changed, scout, repo, s)
     reasons += problems
     if not typecheck_ok:
         reasons.append("typecheck failed")
+    if not build_ok:
+        reasons.append("build failed")
     if vanished:
         reasons.append(f"baseline-passing tests missing or skipped: {vanished[:10]}")
     if regressions:
@@ -194,11 +198,12 @@ async def verify(task: Task | None, scout: ScoutResult, git: GitManager, *, full
         reasons.append(f"flaky on first run, clean on identical re-run: {flaky[:10]}")
 
     passed = (not regressions and not new_failures and not touched and typecheck_ok
-              and not problems)
+              and build_ok and not problems)
     excerpt = "" if passed else _excerpt(run, regressions + new_failures, reasons, tc_out,
-                                         s.ERROR_EXCERPT_MAX_LINES)
+                                         s.ERROR_EXCERPT_MAX_LINES, build_out)
     return Verdict(passed=passed, regressions=regressions, new_failures=new_failures,
                    touched_original_tests=touched, lint_ok=lint_ok, typecheck_ok=typecheck_ok,
+                   build_ok=build_ok,
                    error_excerpt=excerpt, run=run, flaky=flaky, reasons=reasons)
 
 
@@ -238,6 +243,66 @@ async def _typecheck(changed: list[str], scout: ScoutResult, repo: Path,
     return ok, "\n".join(outs)
 
 
+BUILD_INPUT_EXT = JS_EXT + (".css", ".scss", ".sass", ".less", ".html", ".json", ".vue",
+                             ".svelte", ".svg")
+
+
+async def _build(changed: list[str], scout: ScoutResult, repo: Path,
+                 s: Settings) -> tuple[bool, str]:
+    """Run each stack's build when files under it changed. Only stacks whose build was green
+    at baseline carry a `build_cmd` (scout drops the rest). Whatever the build writes is put
+    back afterwards so it can never be committed."""
+    ok, outs = True, []
+    for st in scout.stacks:
+        if not st.build_cmd:
+            continue
+        if not any(is_under(f, st.root) and f.endswith(BUILD_INPUT_EXT) for f in changed):
+            continue
+        before = await _status_paths(repo)
+        code, out, timed_out, _ = await run_process(st.build_cmd, repo / st.root,
+                                                    s.BUILD_TIMEOUT_SEC)
+        await _undo_build_output(repo, before)
+        if code != 0 or timed_out:
+            ok = False
+            outs.append(("build timed out\n" if timed_out else "") + out[-4000:])
+    return ok, "\n".join(outs)
+
+
+async def _status_paths(repo: Path) -> set[str]:
+    code, out, _, _ = await run_process(
+        ["git", "status", "--porcelain", "-z", "--untracked-files=normal"], repo, 60)
+    return {e[3:] for e in out.split("\0") if len(e) > 3} if code == 0 else set()
+
+
+async def _undo_build_output(repo: Path, before: set[str]) -> None:
+    """Restore tracked files the build rewrote and exclude new untracked output locally
+    (.git/info/exclude, never .gitignore)."""
+    code, out, _, _ = await run_process(
+        ["git", "status", "--porcelain", "-z", "--untracked-files=normal"], repo, 60)
+    if code != 0:
+        return
+    restore, exclude = [], []
+    for e in out.split("\0"):
+        if len(e) <= 3 or e[3:] in before:
+            continue
+        status, path = e[:2], e[3:]
+        if status == "??":
+            exclude.append(path)
+        elif "R" not in status and "D" not in status:
+            restore.append(path)
+    if restore:
+        await run_process(["git", "checkout", "--", *restore], repo, 60)
+    if exclude:
+        ex = repo / ".git" / "info" / "exclude"
+        text = ex.read_text(encoding="utf-8") if ex.exists() else ""
+        lines = set(text.splitlines())
+        add = [f"/{p}" for p in exclude if f"/{p}" not in lines]
+        if add:
+            if text and not text.endswith("\n"):
+                text += "\n"
+            ex.write_text(text + "\n".join(add) + "\n", encoding="utf-8")
+
+
 def _rel_to(path: str, root: str) -> str:
     if root in ("", "."):
         return path
@@ -249,7 +314,7 @@ _NOISE_FRAME = re.compile(r"(site-packages|node_modules|/lib/python\d|\\lib\\pyt
 
 
 def _excerpt(run: TestRun, failing: list[str], reasons: list[str], extra: str,
-             max_lines: int) -> str:
+             max_lines: int, build_out: str = "") -> str:
     lines: list[str] = [f"Verification failed: {'; '.join(reasons) or 'see output'}"]
     by_id = {r.id: r for r in run.results}
     first = next((by_id[t] for t in failing if t in by_id), None)
@@ -264,6 +329,8 @@ def _excerpt(run: TestRun, failing: list[str], reasons: list[str], extra: str,
                   if not _NOISE_FRAME.search(ln)]
     if extra:
         lines += ["--- typecheck ---", *extra.splitlines()[-20:]]
+    if build_out:
+        lines += ["--- build ---", *[ln for ln in build_out.splitlines() if ln.strip()][-20:]]
     summ = summary_line(run.output_tail)
     if summ:
         lines.append(summ)

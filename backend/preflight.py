@@ -95,7 +95,11 @@ def check_skills(skills_dir: Path | None = None) -> Check:
         std = load_standards(skills_dir)
     except Exception as e:  # noqa: BLE001
         return Check("skills", False, f"{type(e).__name__}: {e}"[:200])
-    return Check("skills", True, f"{len(std.rules)} rule(s), {len(std.dependencies)} dependency(ies)")
+    detail = (f"{len(std.rules)} rule(s), {len(std.checks)} executable check(s), "
+              f"{len(std.dependencies)} dependency(ies)")
+    if std.warnings:
+        detail += f"; {len(std.warnings)} warning(s): {std.warnings[0]}"
+    return Check("skills", not std.warnings, detail[:300])
 
 
 async def check_opencode(s: Settings, home: Path | None = None) -> Check:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from functools import lru_cache
+from typing import Any
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -38,6 +39,8 @@ class Settings(BaseSettings):
     MAX_TOKENS_PER_TASK: int = 80000
     TASK_TIMEOUT_SEC: int = 240
     MAX_FIX_RETRIES: int = 2
+    QA_FIX_ROUNDS: int = 3          # builder rounds against failing spec tests in QA
+    QA_MAX_ROUNDS: int = 2          # QA passes per HEAD when the gate finds no tests
     PROMPT_ARG_MAX_CHARS: int = 8000
     DIFF_TOLERANCE_FILES: int = 2
     ERROR_EXCERPT_MAX_LINES: int = 80
@@ -50,6 +53,9 @@ class Settings(BaseSettings):
     CR_EXPECTED: bool = True
     CR_INTERRUPT_WINDOW_SEC: int = 60
     CR_POLL_URL: str = ""
+    LEAN_MIN: int = 25          # minutes before the effective freeze
+    WRAP_UP_MIN: int = 15
+    LOCKDOWN_MIN: int = 8
 
     # Git
     TARGET_BRANCH: str = "main"
@@ -61,6 +67,8 @@ class Settings(BaseSettings):
     INSTALL_TIMEOUT_SEC: int = 300
     FULL_SUITE_MAX_SEC: int = 90
     TEST_TIMEOUT_SEC: int = 600
+    VERIFY_BUILD: bool = True       # use the stack's build script as a gate if green at baseline
+    BUILD_TIMEOUT_SEC: int = 300
 
     # Standards checks
     AUTH_DEPENDENCY_NAME: str = ""
@@ -71,6 +79,11 @@ class Settings(BaseSettings):
     TELEMETRY_URL: str = ""
     TELEMETRY_API_KEY: str = ""
     TELEMETRY_INTERVAL_SEC: int = 120
+    TEAM_NAME: str = ""
+    TELEMETRY_FORMAT: str = "json"              # json | status_text | both
+    TELEMETRY_FIELD_MAP: dict[str, str] = {}    # snapshot key -> sent key; when set, only these
+    TELEMETRY_STATIC_FIELDS: dict[str, Any] = {}    # constant fields added to every JSON payload
+    TELEMETRY_EXTRA_HEADERS: dict[str, str] = {}
 
     # Autonomy
     DARK_FACTORY_MODE: bool = True
@@ -83,7 +96,8 @@ class Settings(BaseSettings):
             return None
         return v
 
-    @field_validator("UPSTREAM_EXTRA_HEADERS", "MODEL_PRICES", mode="before")
+    @field_validator("UPSTREAM_EXTRA_HEADERS", "MODEL_PRICES", "TELEMETRY_FIELD_MAP",
+                     "TELEMETRY_STATIC_FIELDS", "TELEMETRY_EXTRA_HEADERS", mode="before")
     @classmethod
     def _empty_json(cls, v):
         if isinstance(v, str) and not v.strip():

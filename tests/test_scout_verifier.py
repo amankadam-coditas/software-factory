@@ -204,3 +204,64 @@ def test_ci_install_steps(tmp_path):
         "      - run: pip install -r requirements-dev.txt\n"
         "      - run: pip install ${{ matrix.dep }}\n")
     assert ci_install_steps(tmp_path) == [["-e", ".[dev]"], ["-r", "requirements-dev.txt"]]
+
+
+# ---- build gate -----------------------------------------------------------------------
+BUILD_PY = (
+    "import pathlib, sys\n"
+    "root = pathlib.Path(__file__).parent\n"
+    "(root / 'dist').mkdir(exist_ok=True)\n"
+    "(root / 'dist' / 'bundle.js').write_text('built')\n"
+    "if (root / 'src' / 'BROKEN.js').exists():\n"
+    "    print('error: cannot resolve BROKEN.js', file=sys.stderr); sys.exit(1)\n"
+)
+
+
+def make_build_scout(root: str = "web"):
+    from backend.models import ScoutResult, StackInfo, TestRun
+    import sys
+    st = StackInfo(root=root, language="node", build_cmd=[sys.executable, "build.py"])
+    return ScoutResult(stacks=[st], install_ok=True, baseline=TestRun(exit_code=0))
+
+
+async def test_build_gate_fails_verdict_when_build_breaks(tmp_path):
+    work, _ = make_fixture_repo(tmp_path, files={"web/build.py": BUILD_PY,
+                                                 "web/src/app.js": "export const a = 1\n"})
+    gm = GitManager(work, "origin", "main")
+    await gm.setup()
+    sc = make_build_scout()
+    s = make_settings()
+    (work / "web/src/app.js").write_text("export const a = 2\n", encoding="utf-8")
+    ok = await verify(None, sc, gm, full=True, settings=s)
+    assert ok.build_ok and ok.passed
+    (work / "web/src/BROKEN.js").write_text("x\n", encoding="utf-8")
+    bad = await verify(None, sc, gm, full=True, settings=s)
+    assert not bad.build_ok and not bad.passed
+    assert "build failed" in bad.reasons
+    assert "--- build ---" in bad.error_excerpt and "cannot resolve" in bad.error_excerpt
+    # the build output never shows up as a change to commit
+    assert not any(f.startswith("web/dist") for f in await gm.changed_files(await gm.head()))
+
+
+async def test_build_gate_skipped_when_stack_untouched(tmp_path):
+    work, _ = make_fixture_repo(tmp_path, files={"web/build.py": BUILD_PY,
+                                                 "web/src/BROKEN.js": "x\n",
+                                                 "api/main.py": "x = 1\n"})
+    gm = GitManager(work, "origin", "main")
+    await gm.setup()
+    (work / "api/main.py").write_text("x = 2\n", encoding="utf-8")
+    v = await verify(None, make_build_scout(), gm, full=True, settings=make_settings())
+    assert v.build_ok
+
+
+async def test_untested_frontend_with_build_script_is_a_stack(tmp_path):
+    work, _ = make_fixture_repo(tmp_path, files={
+        "frontend/package.json": '{"scripts": {"build": "vite build"}, "dependencies": {"react": "18"}}',
+        "frontend/src/App.jsx": "export default () => null\n",
+        "docs/package.json": '{"scripts": {"start": "serve"}}',
+    })
+    stacks = detect_stacks(work, await repo_files(work))
+    found = {s.root: s for s in stacks}
+    assert "frontend" in found and found["frontend"].test_cmd is None
+    assert found["frontend"].build_cmd
+    assert "docs" not in found

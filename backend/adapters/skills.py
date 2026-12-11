@@ -34,10 +34,27 @@ class DependencySpec(BaseModel):
     spec: str = ""          # version range, URL or path
 
 
+CheckKind = Literal["require_pattern", "forbid_pattern", "require_import", "forbid_import"]
+
+
+class PackCheck(BaseModel):
+    """A machine-checkable rule from the pack (a ```forgeline-checks block or `checks:`)."""
+    id: str
+    kind: CheckKind
+    files: str = "**"                 # glob; braces allowed: "src/**/*.{tsx,jsx}"
+    pattern: str                      # regex, or a module name for the *_import kinds
+    when: str | None = None           # regex: only check files whose added lines match it
+    severity: Literal["BLOCKER", "WARNING"] = "BLOCKER"
+    message: str = ""
+    area: Area = "general"
+
+
 class CompiledStandards(BaseModel):
     rules: list[StandardsRule] = []
     dependencies: list[DependencySpec] = []
     summary: str = ""
+    checks: list[PackCheck] = []
+    warnings: list[str] = []          # pack problems that were skipped, for preflight
 
 
 class Finding(BaseModel):
@@ -111,9 +128,42 @@ def _parse_dependency(text: str) -> DependencySpec | None:
     return DependencySpec(name=m2.group(1), manager="pip", spec=m2.group(2)) if m2 else None
 
 
+_CHECKS_BLOCK = re.compile(r"^```\s*forgeline-checks\s*\n(.*?)^```", re.DOTALL | re.MULTILINE)
+
+
+def _parse_checks(data: object, source: str, checks: list[PackCheck],
+                  warnings: list[str]) -> None:
+    if data is None:
+        return
+    if not isinstance(data, list):
+        warnings.append(f"{source}: checks must be a list")
+        return
+    for i, item in enumerate(data, 1):
+        try:
+            c = PackCheck.model_validate({"id": f"check-{len(checks) + 1:02d}", **item})
+            re.compile(c.pattern if c.kind.endswith("pattern") else re.escape(c.pattern))
+            if c.when:
+                re.compile(c.when)
+        except Exception as e:  # noqa: BLE001 - a bad check is skipped, never fatal
+            warnings.append(f"{source}: check {i} skipped: {str(e).splitlines()[0][:160]}")
+            continue
+        checks.append(c)
+
+
 def _compile_markdown(path: Path, rules: list[StandardsRule], deps: list[DependencySpec],
-                      counters: dict[str, int]) -> None:
+                      counters: dict[str, int], checks: list[PackCheck] | None = None,
+                      warnings: list[str] | None = None) -> None:
     text = path.read_text(encoding="utf-8", errors="replace")
+    for block in _CHECKS_BLOCK.finditer(text):
+        try:
+            _parse_checks(yaml.safe_load(block.group(1)), path.name,
+                          checks if checks is not None else [],
+                          warnings if warnings is not None else [])
+        except yaml.YAMLError as e:
+            if warnings is not None:
+                warnings.append(f"{path.name}: forgeline-checks block is not valid YAML: "
+                                f"{str(e).splitlines()[0][:160]}")
+    text = _CHECKS_BLOCK.sub("", text)
     meta: dict = {}
     fm = _FRONT.match(text)
     if fm:
@@ -148,8 +198,12 @@ def _compile_markdown(path: Path, rules: list[StandardsRule], deps: list[Depende
                                    text=item.rstrip(".") + ".", applies_to=file_globs))
 
 
-def _compile_yaml(path: Path, rules: list[StandardsRule], deps: list[DependencySpec]) -> str:
+def _compile_yaml(path: Path, rules: list[StandardsRule], deps: list[DependencySpec],
+                  checks: list[PackCheck] | None = None,
+                  warnings: list[str] | None = None) -> str:
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    _parse_checks(data.get("checks"), path.name, checks if checks is not None else [],
+                  warnings if warnings is not None else [])
     counters: dict[str, int] = {}
     for r in data.get("rules") or []:
         if isinstance(r, str):
@@ -201,24 +255,41 @@ def load_standards(skills_dir: Path) -> CompiledStandards:
         return CompiledStandards()
     rules: list[StandardsRule] = []
     deps: list[DependencySpec] = []
+    checks: list[PackCheck] = []
+    warnings: list[str] = []
     summary = ""
     yml = skills_dir / "forgeline_rules.yaml"
     if yml.exists():
-        summary = _compile_yaml(yml, rules, deps)
+        summary = _compile_yaml(yml, rules, deps, checks, warnings)
     else:
         counters: dict[str, int] = {}
-        for md in sorted(skills_dir.glob("*.md")):
-            if md.name.lower() == "readme.md":
+        # Packs often arrive as one folder per skill (`potato-auth/SKILL.md`): read nested
+        # Markdown too, skipping any folder below the pack root whose name starts with `_`.
+        for md in sorted(skills_dir.rglob("*.md")):
+            rel = md.relative_to(skills_dir).parts
+            if md.name.lower() == "readme.md" or any(x.startswith((".", "_")) for x in rel[:-1]):
                 continue
-            _compile_markdown(md, rules, deps, counters)
+            try:
+                _compile_markdown(md, rules, deps, counters, checks, warnings)
+            except OSError as e:
+                warnings.append(f"{md.name}: unreadable: {e}")
     seen: set[str] = set()
     uniq = []
     for r in rules:
         if r.id not in seen:
             seen.add(r.id)
             uniq.append(r)
+    seen_checks: set[str] = set()
+    uniq_checks = []
+    for c in checks:
+        if c.id in seen_checks:
+            warnings.append(f"duplicate check id {c.id}; the first one wins")
+            continue
+        seen_checks.add(c.id)
+        uniq_checks.append(c)
     return CompiledStandards(rules=uniq, dependencies=deps,
-                             summary=summary[:SUMMARY_MAX_CHARS] or _summarize(uniq, deps))
+                             summary=summary[:SUMMARY_MAX_CHARS] or _summarize(uniq, deps),
+                             checks=uniq_checks, warnings=warnings)
 
 
 def _match(path: str, pattern: str) -> bool:
@@ -368,12 +439,70 @@ def check_brand_tokens(diff: str, repo: Path) -> list[Finding]:
 CHECKS: list[Check] = [check_auth_dependency, check_ui_library, check_brand_tokens]
 
 
-def run_checks(diff: str, repo: Path, settings: Settings | None = None) -> list[Finding]:
+def _expand_braces(pattern: str) -> list[str]:
+    m = re.search(r"\{([^{}]*)\}", pattern)
+    if not m:
+        return [pattern]
+    return [x for alt in m.group(1).split(",")
+            for x in _expand_braces(pattern[:m.start()] + alt + pattern[m.end():])]
+
+
+def glob_match(path: str, pattern: str) -> bool:
+    return any(_match(path, p) for p in _expand_braces(pattern))
+
+
+def _import_regex(module: str) -> re.Pattern[str]:
+    m = re.escape(module)
+    return re.compile(rf"(^\s*(from|import)\s+{m}(\.|\s|$)|from\s+['\"]{m}(/[^'\"]*)?['\"]|"
+                      rf"require\(\s*['\"]{m}(/[^'\"]*)?['\"]\s*\)|"
+                      rf"import\s+['\"]{m}(/[^'\"]*)?['\"])")
+
+
+def check_pack_rules(diff: str, repo: Path, checks: list[PackCheck]) -> list[Finding]:
+    """Run the pack's own checks on the added lines (forbid_*) or on the whole changed file
+    (require_*). A `when` regex limits a check to files whose added lines match it."""
+    if not checks:
+        return []
+    by_file: dict[str, list[AddedLine]] = {}
+    for a in added_lines(diff):
+        by_file.setdefault(a.file, []).append(a)
+    out: list[Finding] = []
+    for c in checks:
+        rx = _import_regex(c.pattern) if c.kind.endswith("import") else re.compile(c.pattern)
+        when = re.compile(c.when) if c.when else None
+        for file, lines in by_file.items():
+            if not glob_match(file, c.files):
+                continue
+            trigger = next((a for a in lines if when.search(a.text)), None) if when else lines[0]
+            if trigger is None:
+                continue
+            msg = c.message or (f"must use `{c.pattern}`" if c.kind.startswith("require")
+                                else f"must not use `{c.pattern}`")
+            if c.kind.startswith("forbid"):
+                hits = [a for a in lines if rx.search(a.text)]
+                for a in hits[:5]:
+                    out.append(Finding(rule_id=c.id, file=file, line=a.line, severity=c.severity,
+                                       message=msg))
+            else:
+                try:
+                    whole = (Path(repo) / file).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if not rx.search(whole):
+                    out.append(Finding(rule_id=c.id, file=file, line=trigger.line,
+                                       severity=c.severity, message=msg))
+    return out
+
+
+def run_checks(diff: str, repo: Path, settings: Settings | None = None,
+               standards: CompiledStandards | None = None) -> list[Finding]:
     token = _ACTIVE.set(settings) if settings is not None else None
     try:
         out: list[Finding] = []
         for check in CHECKS:
             out += check(diff, repo)
+        if standards is not None:
+            out += check_pack_rules(diff, repo, standards.checks)
         return out
     finally:
         if token is not None:

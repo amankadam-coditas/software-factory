@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -29,6 +30,56 @@ TRIGGERS: dict[str, str] = {
     "escalation_resolved": "escalation", "human_input": "human_input",
     "run_finished": "run_end", "run_frozen": "run_end",
 }
+
+
+# Stage -> SDLC station, as the event's status report names them.
+STATIONS: dict[str, str] = {
+    "IDLE": "idle", "SCOUT": "understand", "PLAN": "plan", "BUILD": "build", "VERIFY": "test",
+    "QA": "test", "GATE": "review", "LISTEN": "done", "DONE": "done", "FAILED": "failed",
+    "WAITING_FOR_HUMAN": "waiting for a human",
+}
+
+
+def current_task(state: RunState) -> tuple[int, str]:
+    """(1-based position, title) of the task in progress; else of the last finished one."""
+    tasks = state.tasks
+    if state.current_task_id:
+        for i, t in enumerate(tasks, 1):
+            if t.id == state.current_task_id:
+                return i, t.title
+    done = [i for i, t in enumerate(tasks, 1) if t.status in ("DONE", "SKIPPED", "CANCELLED")]
+    if done:
+        return done[-1], tasks[done[-1] - 1].title
+    return 0, ""
+
+
+def stuck_on(state: RunState) -> str:
+    """The most important thing holding the run up, or "nothing"."""
+    if state.stage == "WAITING_FOR_HUMAN":
+        return "waiting for a human answer"
+    if state.stage == "FAILED" and state.error:
+        return f"run failed: {state.error[:160]}"
+    t = state.task(state.current_task_id) if state.current_task_id else None
+    if t is not None and t.retries:
+        last = t.notes[-1][:120] if t.notes else "verification failed"
+        return f"{t.id} on fix retry {t.retries}: {last}"
+    if state.known_gaps:
+        return f"{len(state.known_gaps)} spec test(s) still failing, dropped to keep HEAD green"
+    return "nothing"
+
+
+def status_text(snap: TelemetrySnapshot) -> str:
+    """The plain-text status block from the event's draft protocol."""
+    now = datetime.now().astimezone().strftime("%H:%M")
+    head = f"# status · team {snap.team or '-'} · {now}"
+    task = (f"{snap.current_task_index} of {snap.tasks_total} · {snap.current_task_title}"
+            if snap.current_task_index else f"0 of {snap.tasks_total}")
+    rows = [("task", task), ("station", snap.station),
+            ("tests", f"{snap.tests_current_passed} of {snap.tests_total} passing"),
+            ("commits", f"{snap.commits_count} so far"),
+            ("cost", f"${snap.estimated_cost_usd:.2f} so far"),
+            ("stuck on", snap.stuck_on)]
+    return "\n".join([head, *(f"{k + ':':<10} {v}" for k, v in rows)])
 
 
 class NullTelemetry:
@@ -85,7 +136,15 @@ class TelemetryReporter:
             to_freeze = int((self.settings.CODE_FREEZE_AT - utcnow()).total_seconds())
         absorbed = sum(1 for c in state.change_requests if c.absorbed)
         relayed = sum(1 for c in state.change_requests if c.operator_relayed)
+        index, title = current_task(state)
+        tests_total = state.tests_current_passed + state.tests_current_failed
+        if tests_total == 0:
+            tests_total = state.tests_baseline_passed
         return TelemetrySnapshot(
+            team=self.settings.TEAM_NAME, station=STATIONS.get(state.stage, state.stage.lower()),
+            current_task_index=index, current_task_title=title, tests_total=tests_total,
+            stuck_on=stuck_on(state), human_inputs=list(state.human_inputs),
+            known_gaps=len(state.known_gaps),
             run_id=state.run_id, timestamp=utcnow().isoformat(), stage=state.stage,
             deadline_phase=phase, seconds_to_freeze=to_freeze,
             active_model=(totals.last_model if totals else None),
@@ -107,9 +166,30 @@ class TelemetryReporter:
             change_requests_absorbed=absorbed,
             auto_resolved_escalations=state.auto_resolved_escalations)
 
-    def format_payload(self, snap: TelemetrySnapshot) -> dict[str, Any]:
-        """Map the snapshot to the event-provided schema. Until it is known: as is."""
-        return json.loads(snap.model_dump_json())
+    def format_payload(self, snap: TelemetrySnapshot) -> dict[str, Any] | str:
+        """Shape the snapshot for the event endpoint, from settings only:
+        TELEMETRY_FORMAT json (mapped JSON), status_text (the plain-text status block) or both
+        (mapped JSON plus a `status_text` field); TELEMETRY_FIELD_MAP renames and selects keys;
+        TELEMETRY_STATIC_FIELDS adds constant keys."""
+        fmt = (self.settings.TELEMETRY_FORMAT or "json").strip().lower()
+        if fmt == "status_text":
+            return status_text(snap)
+        raw = json.loads(snap.model_dump_json())
+        fmap = self.settings.TELEMETRY_FIELD_MAP
+        body: dict[str, Any] = ({dst: raw[src] for src, dst in fmap.items() if src in raw}
+                                if fmap else raw)
+        body.update(self.settings.TELEMETRY_STATIC_FIELDS)
+        if fmt == "both":
+            body["status_text"] = status_text(snap)
+        return body
+
+    def write_status_file(self, snap: TelemetrySnapshot) -> None:
+        try:
+            self.factory_dir.mkdir(parents=True, exist_ok=True)
+            (self.factory_dir / "STATUS.md").write_text(status_text(snap) + "\n",
+                                                        encoding="utf-8")
+        except OSError:
+            pass
 
     # ---- outbox ----------------------------------------------------------------------
     def _read_outbox(self) -> list[dict[str, Any]]:
@@ -141,14 +221,21 @@ class TelemetryReporter:
         return len(self._read_outbox())
 
     # ---- sending -----------------------------------------------------------------------
-    async def _post(self, payload: dict[str, Any]) -> int | None:
-        headers = {"Content-Type": "application/json"}
+    async def _post(self, payload: dict[str, Any] | str) -> int | None:
+        text = isinstance(payload, str)
+        headers = {"Content-Type": "text/plain; charset=utf-8" if text else "application/json"}
+        headers.update(self.settings.TELEMETRY_EXTRA_HEADERS)
         if self.settings.TELEMETRY_API_KEY:
             headers["Authorization"] = f"Bearer {self.settings.TELEMETRY_API_KEY}"
         client = self._client or httpx.AsyncClient(timeout=TIMEOUT_S)
         try:
-            r = await client.post(self.settings.TELEMETRY_URL, json=payload, headers=headers,
-                                  timeout=TIMEOUT_S)
+            if text:
+                r = await client.post(self.settings.TELEMETRY_URL,
+                                      content=payload.encode("utf-8"), headers=headers,
+                                      timeout=TIMEOUT_S)
+            else:
+                r = await client.post(self.settings.TELEMETRY_URL, json=payload,
+                                      headers=headers, timeout=TIMEOUT_S)
             self.last_status = r.status_code
             return r.status_code
         except Exception as e:  # noqa: BLE001 - telemetry must never raise
@@ -168,7 +255,14 @@ class TelemetryReporter:
 
     async def send(self, reason: str = "heartbeat") -> bool:
         """Send the current snapshot, draining the outbox first. True if everything,
-        the current snapshot included, was delivered."""
+        the current snapshot included, was delivered. `.factory/STATUS.md` is refreshed
+        on every call, with or without an endpoint."""
+        try:
+            state = self._get_state()
+            if state is not None:
+                self.write_status_file(self.snapshot(state))
+        except Exception:  # noqa: BLE001
+            pass
         if not self.settings.TELEMETRY_URL:
             return False
         try:

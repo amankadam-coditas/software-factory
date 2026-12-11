@@ -205,12 +205,20 @@ def _node_stack(repo: Path, root: str, files: list[str]) -> StackInfo | None:
         runner = "jest"
     has_tests = any(_contains(root, f) and is_test_path(f) and
                     not f.endswith(".py") for f in files)
-    if runner == "unknown" and not has_tests:
+    untested = runner == "unknown" and not has_tests
+    # A frontend with no tests still gets a stack when it can be built or typechecked,
+    # so its changes are verified by the build and the typecheck instead of by nothing.
+    if untested and not ("build" in scripts or
+                         ((d / "tsconfig.json").exists() and "typescript" in deps)):
         return None
     st = StackInfo(root=root, language="node", test_runner=runner)
     st.test_dirs = _test_dirs(root, files, lambda f: not f.endswith(".py"))
     st.install_cmd = _node_install_cmds(d)[0]
-    st.test_cmd, st.env = _node_test_cmd(test_script, runner)
+    if untested:
+        st.test_cmd, st.env = None, {}
+        st.notes.append("no test runner; verified by build and typecheck only")
+    else:
+        st.test_cmd, st.env = _node_test_cmd(test_script, runner)
     if "react-scripts test" in test_script:
         st.test_runner = "jest"
     if (d / "tsconfig.json").exists() and "typescript" in deps:
@@ -842,6 +850,14 @@ async def _check_static_tools(repo: Path, st: StackInfo, settings: Settings) -> 
         if code != 0 or timed_out:
             st.notes.append("typecheck missing or failing at baseline; not used as a gate")
             st.typecheck_cmd = None
+    if st.build_cmd:
+        if not settings.VERIFY_BUILD:
+            st.build_cmd = None
+        else:
+            code, _, timed_out, _ = await run_process(st.build_cmd, d, settings.BUILD_TIMEOUT_SEC)
+            if code != 0 or timed_out:
+                st.notes.append("build failing or too slow at baseline; not used as a gate")
+                st.build_cmd = None
     if st.lint_cmd:
         version_cmd = ([*st.lint_cmd, "--version"] if st.language == "node"
                        else [*st.lint_cmd[:3], "--version"])

@@ -249,6 +249,11 @@ class RunState(BaseModel):
     qa_rounds: int = 0
     qa_head: str | None = None       # HEAD after the last QA pass; QA reruns only on new work
     gate_head: str | None = None     # HEAD after the last gate; the gate reruns only on new work
+    # Every human action, typed: {"at", "kind", "summary"}. Kinds: escalation_answer,
+    # operator_relayed_cr, restart.
+    human_inputs: list[dict[str, Any]] = []
+    # QA tests written from the spec that still fail and had to be dropped: {"id", "reason"}.
+    known_gaps: list[dict[str, str]] = []
 
     def task(self, task_id: str) -> Task | None:
         return next((t for t in self.tasks if t.id == task_id), None)
@@ -260,6 +265,7 @@ class QAReport(BaseModel):
     tests_written: int = 0
     tests_kept: list[str] = []
     tests_dropped: list[dict[str, str]] = []     # {"id", "reason"}
+    known_gaps: list[dict[str, str]] = []        # dropped spec tests the code still fails
     triage: str = ""                              # what happened to the failures
     builder_fix: str = "not needed"               # not needed | shipped | rolled_back | skipped
     committed_sha: str | None = None
@@ -282,6 +288,7 @@ class GateReport(BaseModel):
     llm_review: str = "not run"                   # not run | ran | refused | failed
     pushed: bool = False
     notes: list[str] = []
+    needs_tests: bool = False                     # feature shipped without any factory test
 
     @property
     def blockers(self) -> list[dict[str, Any]]:
@@ -317,6 +324,15 @@ class TelemetrySnapshot(BaseModel):
     operator_relayed_crs: int
     change_requests_absorbed: int
     auto_resolved_escalations: int
+    # Status-report shape (event slides): who, where in the plan, and what blocks it.
+    team: str = ""
+    station: str = ""
+    current_task_index: int = 0
+    current_task_title: str = ""
+    tests_total: int = 0
+    stuck_on: str = "nothing"
+    human_inputs: list[dict[str, Any]] = []
+    known_gaps: int = 0
 
 
 RESULT_FILE = "{RESULT_FILE}"   # placeholder in StackInfo.test_cmd, replaced per run
