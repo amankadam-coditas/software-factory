@@ -41,7 +41,10 @@ re-punctuate any of them.
    - `test_targets`: test files (or `file::test` ids) that prove the task. They must follow
      the repo's test conventions from the map. Never point a task at an existing test
      file for editing: put new tests in **new** test files, and list those new files
-     both in `target_files` and in `test_targets`.
+     both in `target_files` and in `test_targets`.{% if untested_roots %}
+     Exception: these package roots have no test runner: {{ untested_roots|join(", ") }}.
+     A task whose files all lie under them may leave `test_targets` empty; the factory
+     proves it with that package's build and typecheck. Do not add a test framework.{% endif %}
    - `contract_tokens`: the tokens this task must use; `acceptance_ref`: the AC ids it serves.
    - `kind`: "feature" (default), "dependency" or "test".
 5. Put reversible guesses in `assumptions`. Use `escalations` only for blocking

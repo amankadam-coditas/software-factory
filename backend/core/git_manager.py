@@ -189,9 +189,20 @@ class GitManager:
     async def head(self) -> str:
         return (await self._git("rev-parse", "HEAD"))[1].strip()
 
+    # The run trail the factory commits itself: never part of the work it reviews.
+    trail_paths: tuple[str, ...] = ()
+
+    def is_trail(self, path: str) -> bool:
+        return any(path == t or path.startswith(t.rstrip("/") + "/") for t in self.trail_paths)
+
+    def _trail_pathspec(self) -> list[str]:
+        return ["--", ".", *(f":(exclude){t}" for t in self.trail_paths)] \
+            if self.trail_paths else []
+
     async def _untracked(self) -> list[str]:
         out = (await self._git("ls-files", "--others", "--exclude-standard", "-z"))[1]
-        return [f for f in out.split("\0") if f and not f.startswith(".factory/")]
+        return [f for f in out.split("\0")
+                if f and not f.startswith(".factory/") and not self.is_trail(f)]
 
     async def changed_files(self, since: str) -> list[str]:
         """Files changed since `since`: committed, staged, unstaged and untracked."""
@@ -199,7 +210,8 @@ class GitManager:
         out = (await self._git("diff", "--no-renames", "--name-only", "-z", since))[1]
         files = {f for f in out.split("\0") if f}
         files.update(await self._untracked())
-        return sorted(f for f in files if not f.startswith(".factory/") and not is_junk(f))
+        return sorted(f for f in files if not f.startswith(".factory/") and not is_junk(f)
+                      and not self.is_trail(f))
 
     async def restore_tracked_junk(self) -> list[str]:
         """Undo changes to tracked build by-products (.pyc and friends) so they are never
@@ -212,7 +224,7 @@ class GitManager:
 
     async def diff(self, since: str) -> str:
         """Unified diff of the working tree against `since`, untracked files included."""
-        text = (await self._git("diff", "--no-color", since))[1]
+        text = (await self._git("diff", "--no-color", since, *self._trail_pathspec()))[1]
         parts = [text] if text else []
         for rel in await self._untracked():
             p = self.repo / rel
@@ -264,13 +276,14 @@ class GitManager:
 
     # ---- mutations -----------------------------------------------------------
     async def commit(self, message: str, *, paths: list[str] | None = None,
-                     trailers: dict[str, str] | None = None) -> str:
+                     trailers: dict[str, str] | None = None, force: bool = False) -> str:
         """Commit everything (or only `paths`). Trailers from `trailer_source` (run-level:
         tests, tokens, cost, human inputs) and `trailers` are appended as a final paragraph,
         with `Factory-Task` taken from a `type(TASK): subject` message."""
         await self.restore_tracked_junk()
         if paths:
-            await self._git("add", "-A", "--", *paths)
+            # force: the trail goes in even where the repo's .gitignore matches its files
+            await self._git("add", "-A", *(["-f"] if force else []), "--", *paths)
         else:
             await self._git("add", "-A")
         code, _, _ = await self._git("diff", "--cached", "--quiet", check=False)

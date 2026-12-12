@@ -6,7 +6,7 @@ export const EVENT_TYPES = [
   // run lifecycle
   "run_started", "run_resumed", "run_stopped", "run_finished", "run_frozen", "stage_changed", "phase_changed",
   "lockdown_started", "deadline_stop", "git_setup", "git_lock_cleared", "scout",
-  "plan_ready", "plan_rejected", "delta_plan_ready", "replan_failed",
+  "plan_ready", "plan_rejected", "ui_kit_rules", "trail_committed", "github_issue", "github_issues_baseline", "browser_check", "delta_plan_ready", "replan_failed",
   // tasks and git
   "task_status", "task_failed_check", "task_interrupted", "rollback", "test_run",
   "commit", "push", "reset", "report_published", "qa_started", "qa_test_dropped", "qa_fix_round", "qa_known_gaps", "tests_required", "qa_report", "gate_fix", "gate_report",
@@ -87,6 +87,11 @@ function describe(type: string, d: Record<string, any>): Omit<FactoryEvent, keyo
     case "scout": return m(`Scout: ${firstLine(d.message)}`);
     case "plan_ready": return m(`Plan ready: ${plural(d.tasks?.length ?? 0, "task")}, ${plural(d.contracts ?? 0, "contract")}`, "info",
       d.tasks?.length ? d.tasks.join(", ") : undefined);
+    case "ui_kit_rules": return m(`UI library rules found: ${(d.kits ?? []).map((k: any) => k.package).join(", ")}`, "neutral");
+    case "trail_committed": return m(`Run trail committed to main (${d.files ?? 0} files, ${d.reason ?? ""})`, d.pushed ? "info" : "warn");
+    case "github_issue": return m(`New story from GitHub issue #${d.number}: ${d.title ?? ""}`, "info", d.cr ? `queued as ${d.cr}` : undefined);
+    case "github_issues_baseline": return m(`Watching GitHub issues (${(d.open ?? []).length} already open${d.include_existing ? ", included" : ", left alone"})`, "neutral");
+    case "browser_check": return d.skipped || d.error ? m(`Browser check skipped: ${d.skipped ?? d.error}`, "warn") : m(`Browser check: ${d.pages} page(s), ${d.errors} browser error(s)`, d.errors ? "warn" : "info", d.testids_missing?.length ? `test ids not reached: ${d.testids_missing.join(", ")}` : undefined);
     case "plan_rejected": return m(`Plan rejected (attempt ${d.attempt ?? "?"})${d.origin ? " for " + d.origin : ""}`, "warn",
       Array.isArray(d.errors) ? d.errors.join("\n") : undefined);
     case "delta_plan_ready": return m(`${!d.origin || d.origin === "initial" ? "Re-plan" : "Plan for " + d.origin}: ${plural(d.tasks?.length ?? 0, "new task")}${d.cancel?.length ? `, cancels ${d.cancel.join(", ")}` : ""}`, "info",

@@ -24,10 +24,11 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from ..adapters.change_request import ChangeRequestQueue
-from ..adapters.skills import CompiledStandards, load_standards
+from ..adapters.github_issues import GitHubIssues
+from ..adapters.skills import CompiledStandards, load_standards, with_ui_kits
 from ..adapters.telemetry import NullTelemetry, TelemetryReporter, status_text
 from ..config import Settings
-from ..models import (ChangeRequest, DeadlinePhase, Event, Plan, RunState, ScoutResult, Stage,
+from ..models import (ChangeRequest, ContractToken, DeadlinePhase, Event, Plan, RunState, ScoutResult, Stage,
                       Task, utcnow)
 from ..state_store import StateStore
 from . import builder, gate, planner, qa_agent, run_report
@@ -56,11 +57,14 @@ class Orchestrator:
         self.store = store
         self.git = git
         self.repo = git.repo
+        self.git.trail_paths = tuple(x for x in (settings.TRAIL_DIR.strip().strip("/"),
+                                                 settings.TRAIL_DOC.strip()) if x)
         self.factory = self.repo / ".factory"
         self.governor = governor or DeadlineGovernor.from_settings(settings)
         self.crs = crs or ChangeRequestQueue(self.factory, emit=store.emit_nowait,
                                              poll_url=settings.CR_POLL_URL)
         self.crs.add_listener(self._on_cr)
+        self.issues = GitHubIssues(self.repo, self.crs, settings, emit=store.emit_nowait)
         self.escalations = escalations or EscalationManager(settings, store, self.factory)
         if hasattr(self.escalations, "attach"):
             self.escalations.attach(self)
@@ -69,6 +73,7 @@ class Orchestrator:
             self.telemetry.bind(lambda: self.state, self.governor)
         self._scout_fn = scout_fn or (lambda r, g, s, e: run_scout(r, g, s, emit=e))
         self.standards = standards
+        self._ui_kits_merged = False
         self.scout_result: ScoutResult | None = None
         self.state: RunState | None = None
         # LISTEN waits for change requests until the freeze (or stop_listening()); without
@@ -260,6 +265,8 @@ class Orchestrator:
                     if task.status == "DONE":
                         task.pushed = True
         self._update_cr_absorption()
+        if pushed:
+            await self._commit_trail("freeze")
         st.finished = True
         self.set_stage(Stage.DONE)
         self.emit("run_frozen", head=head, pushed=pushed, last_pushed_sha=st.last_pushed_sha,
@@ -268,6 +275,9 @@ class Orchestrator:
     # ---- the state machine ---------------------------------------------------------
     async def _drive(self) -> None:
         await self._drive_inner()
+        st = self.state
+        if st is not None and st.stage != Stage.DONE.value:     # a freeze already did it
+            await self._commit_trail("run end")
         await self._publish_report("run end")
         # Guaranteed delivery of the final snapshot: the trigger loop is already cancelled.
         await self.telemetry.send("run_end")
@@ -280,6 +290,7 @@ class Orchestrator:
                   start=DeadlinePhase(st.deadline_phase))),
               asyncio.create_task(self.crs.watch_inbox(interval_s=self.inbox_interval_s)),
               asyncio.create_task(self.crs.poll()),
+              asyncio.create_task(self.issues.run()),
               asyncio.create_task(self.telemetry.run_triggers()),
               asyncio.create_task(self.telemetry.run_heartbeat())]
         await asyncio.sleep(0)
@@ -345,6 +356,8 @@ class Orchestrator:
         st = self.state
         assert st is not None
         st.current_task_id = None
+        await self._browser_check()
+        await self._commit_trail("feature shipped")
         st.finished = True
         self.set_stage(Stage.LISTEN)
         done = sum(t.status == "DONE" for t in st.tasks)
@@ -400,6 +413,14 @@ class Orchestrator:
         assert st is not None and self.scout_result is not None
         if self.standards is None:
             self.standards = load_standards(ROOT / "skills")
+        if not self._ui_kits_merged:
+            self._ui_kits_merged = True
+            self.standards, kits = with_ui_kits(
+                self.standards, self.repo, [s.root for s in self.scout_result.stacks],
+                self.settings)
+            if kits:
+                self.emit("ui_kit_rules", kits=[{"package": k.package, "rules": k.rules_path,
+                                                 "full": k.full_path} for k in kits])
         if st.plan_done:
             return True
         if not self.governor.may_start("task"):
@@ -528,7 +549,8 @@ class Orchestrator:
         assert self.state is not None
         return planner.DeltaContext(self.state, git_log=log,
                                     factory_tests=sorted(self.git.factory_tests),
-                                    original_tests=self.git.original_tests)
+                                    original_tests=self.git.original_tests,
+                                    stacks=self.scout_result.stacks if self.scout_result else None)
 
     async def _absorb_crs(self) -> None:
         st = self.state
@@ -656,6 +678,70 @@ class Orchestrator:
                 self.emit("tests_required", qa_rounds=st.qa_rounds)
                 st.qa_head = None
                 await self._qa_and_gate(_retest=True)
+
+    async def _browser_check(self) -> None:
+        """Open the shipped app in a real browser (advice for the trail, never a gate)."""
+        if not self.settings.BROWSER_CHECK or self._lockdown \
+                or self.governor.phase() == DeadlinePhase.LOCKDOWN:
+            return
+        from .browser_check import browser_check
+        try:
+            tokens_file = self.factory / "CONTRACT_TOKENS.json"
+            tokens = [ContractToken.model_validate(t) for t in
+                      json.loads(tokens_file.read_text(encoding="utf-8"))] \
+                if tokens_file.exists() else []
+            budget = (self.settings.BROWSER_START_TIMEOUT_SEC + 60 +
+                      self.settings.BROWSER_PAGE_TIMEOUT_SEC * 2 *
+                      (self.settings.BROWSER_MAX_PAGES + 4))
+            await asyncio.wait_for(browser_check(self.repo, tokens, self.settings,
+                                                 self.store.emit_nowait), budget)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            self.emit("error", where="browser_check", message=f"{type(e).__name__}: {e}"[:300])
+
+    async def _commit_trail(self, reason: str) -> None:
+        """Commit and push the run trail (TRAIL_DIR and TRAIL_DOC) to the target branch, as
+        the factory. Only trail paths are staged, so the code on main does not change and main
+        stays green. Best effort: a failure is logged and never affects the run."""
+        st = self.state
+        if st is None or not self.settings.TRAIL_DIR.strip():
+            return
+        try:
+            tel = TelemetryReporter(self.settings, self.factory, None, self.ledger,
+                                    lambda: st, governor=self.governor)
+            snap = tel.snapshot(st)
+            models = (self.ledger.model_totals()
+                      if self.ledger is not None and hasattr(self.ledger, "model_totals")
+                      else None)
+            files = run_report.trail_files(
+                st, self.factory, self.settings, status=status_text(snap),
+                totals=self.ledger.totals() if self.ledger is not None else None, models=models)
+            for rel, data in files.items():
+                target = self.repo / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+            try:
+                sha = await self.git.commit(f"chore(factory): run trail, {reason}",
+                                            paths=list(self.git.trail_paths), force=True)
+            except GitError as e:
+                if "nothing to commit" in str(e):
+                    return
+                raise
+            pushed = False
+            if self.git.auto_push:
+                try:
+                    await self.git.push()
+                    pushed = True
+                    st.last_pushed_sha = sha
+                except PushFailed as e:
+                    self.emit("error", where="trail", message=f"trail push failed: {e}"[:300])
+            self.emit("trail_committed", sha=sha, files=len(files), reason=reason, pushed=pushed)
+            self.checkpoint()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            self.emit("error", where="trail", message=f"{type(e).__name__}: {e}"[:300])
 
     async def _publish_report(self, reason: str) -> None:
         """Push RUN_REPORT.md and the run's artifacts to REPORT_BRANCH, so the fork carries

@@ -76,14 +76,20 @@ async def check_telemetry(s: Settings) -> Check:
     headers = {"Content-Type": "application/json"}
     if s.TELEMETRY_API_KEY:
         headers["Authorization"] = f"Bearer {s.TELEMETRY_API_KEY}"
-    payload = {"preflight": True, "timestamp": datetime.now(timezone.utc).isoformat()}
+    payload: dict = {"preflight": True, "timestamp": datetime.now(timezone.utc).isoformat()}
+    if (s.TELEMETRY_FORMAT or "").strip().lower() == "factory_floor":
+        from .adapters.telemetry import FLOOR_STAGES
+        payload = {"type": "pipeline", "stages": FLOOR_STAGES, "stage": "scout",
+                   "status": "working", "now": "Preflight: checking the factory before the run",
+                   **s.TELEMETRY_STATIC_FIELDS}
     try:
         async with httpx.AsyncClient(timeout=TELEMETRY_TIMEOUT_S) as client:
             r = await client.post(s.TELEMETRY_URL, json=payload, headers=headers)
     except Exception as e:  # noqa: BLE001 - any failure is a failed check, not a crash
         return Check("telemetry", False, f"unreachable: {type(e).__name__}: {e}"[:200])
     if not 200 <= r.status_code < 300:
-        return Check("telemetry", False, f"endpoint returned HTTP {r.status_code}")
+        return Check("telemetry", False,
+                     f"endpoint returned HTTP {r.status_code}: {r.text[:200]}")
     return Check("telemetry", True, f"HTTP {r.status_code}")
 
 

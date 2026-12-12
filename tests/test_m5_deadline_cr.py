@@ -531,3 +531,42 @@ async def test_failed_task_replanned_once_and_dependents_follow_replacement(harn
     assert remote_log(h.bare)[:3] == ["feat(T-03): Add power",
                                       "feat(T-04): Add multiply (replanned)",
                                       "feat(T-02): Add divide"]
+
+
+def test_tasks_in_a_stack_without_test_runner_may_omit_test_targets():
+    from backend.core.planner import check_plan, untested_roots
+    from backend.models import PlanOutput, StackInfo
+    stacks = [StackInfo(root="backend", language="python", test_cmd=["pytest"]),
+              StackInfo(root="frontend", language="node", test_cmd=None,
+                        build_cmd=["npm", "run", "build"])]
+    assert untested_roots(stacks) == ["frontend"]
+    ui = _task("T-01", target_files=["frontend/src/pages/StatsPage.tsx",
+                                     "frontend/src/styles.css"], test_targets=[])
+    api = _task("T-02", target_files=["backend/app/routers/stats.py"], test_targets=[])
+    mixed = _task("T-03", target_files=["frontend/src/App.tsx", "backend/app/main.py"],
+                  test_targets=[])
+    out = PlanOutput(feature_summary="s", scope_in=[], scope_out=[], acceptance=[],
+                     contracts=["nothing"], tasks=[ui, api, mixed])
+    errors = check_plan(out, [], stacks)
+    assert "task T-01 has no test_targets" not in errors
+    assert "task T-02 has no test_targets" in errors
+    assert "task T-03 has no test_targets" in errors
+    # without stack info the rule stays strict
+    assert "task T-01 has no test_targets" in check_plan(out, [])
+    # delta plans follow the same rule
+    st = RunState(run_id="r", repo=".", feature="f", tasks=[_task("T-09")])
+    ctx = DeltaContext(st, git_log="", factory_tests=[], original_tests=set(), stacks=stacks)
+    dout = DeltaPlanOutput(feature_summary="s", scope_in=[], scope_out=[], acceptance=[],
+                           contracts=["nothing"], tasks=[ui.model_copy(update={"id": "T-10"})])
+    assert not any("test_targets" in e for e in check_delta(dout, [], ctx, 6))
+
+
+def test_plan_prompt_mentions_untested_roots():
+    from backend.core.prompting import render
+    from backend.core.planner import plan_schema
+    text = render("plan.md", feature="f", tokens=[], repo_map="m", standards_summary="",
+                  standards_rules=[], untested_roots=["frontend"], schema=plan_schema())
+    assert "no test runner: frontend" in text
+    assert "no test runner" not in render(
+        "plan.md", feature="f", tokens=[], repo_map="m", standards_summary="",
+        standards_rules=[], untested_roots=[], schema=plan_schema())

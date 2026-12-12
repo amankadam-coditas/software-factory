@@ -50,7 +50,9 @@ Copy **every one of these, character for character**, into at least one entry of
 4. `tasks` holds **only new tasks**: {% if replan %}1 to 3{% else %}1 to 6{% endif %} of them, each touching 1 to 4 files. Use ids
    starting at `{{ next_id }}` (never reuse an existing id). `depends_on` may name
    existing tasks or earlier new tasks. Give every task `test_targets` that follow the
-   repo's test conventions; new tests go in **new** test files or in the factory tests above.
+   repo's test conventions; new tests go in **new** test files or in the factory tests above.{% if untested_roots %}
+   A task whose files all lie under {{ untested_roots|join(", ") }} (no test runner) may leave
+   `test_targets` empty; build and typecheck prove it.{% endif %}
 5. `cancel_task_ids`: pending tasks the change makes obsolete. If you cancel a task,
    cancel or replace the pending tasks that depend on it too.
 6. `factory_tests_to_update`: factory tests whose expectations change; the new tasks

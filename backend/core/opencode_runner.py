@@ -187,10 +187,14 @@ class AgentRunner:
                 cmd.append("--auto")
             if sid:
                 cmd += ["--session", sid]
+            # Every prompt is kept for the trail; a long one is also how it is passed.
+            stamp = f"{task_id}-{stage}-{int(time.time() * 1000)}"
+            pfile = repo / ".factory" / "prompts" / f"{stamp}.md"
+            pfile.parent.mkdir(parents=True, exist_ok=True)
+            pfile.write_text(prompt, encoding="utf-8")
+            log_path = repo / ".factory" / "agent-logs" / f"{stamp}.jsonl"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
             if len(prompt) > self.settings.PROMPT_ARG_MAX_CHARS:
-                pfile = repo / ".factory" / "prompts" / f"{task_id}-{int(time.time() * 1000)}.md"
-                pfile.parent.mkdir(parents=True, exist_ok=True)
-                pfile.write_text(prompt, encoding="utf-8")
                 cmd += ["Follow the instructions in the attached file exactly.",
                         f"--file={pfile}"]
             else:
@@ -206,32 +210,40 @@ class AgentRunner:
             self.current_proc = proc
             self._current_tree = tree
 
-            async def pump_stdout() -> None:
+            def handle(line: bytes) -> None:
                 nonlocal sid, budget, step_text, last_text
+                try:
+                    ev = json.loads(line.decode("utf-8", "replace"))
+                except ValueError:
+                    return
+                if not isinstance(ev, dict):
+                    return
+                events.append(ev)
+                sid = ev.get("sessionID") or ev.get("sessionId") or sid
+                etype = ev.get("type", "")
+                part = ev.get("part") or {}
+                if etype == "step_start":
+                    step_text = []
+                elif etype == "text" and isinstance(part, dict):
+                    step_text.append(part.get("text", ""))
+                    last_text = step_text
+                elif etype == "error" and BUDGET_CODE in json.dumps(ev):
+                    budget = True
+                self._event("agent_event", task=task_id, stage=stage,
+                            **_summarize(etype, part, ev))
+
+            async def pump_stdout() -> None:
                 assert proc and proc.stdout
-                while True:
-                    line = await proc.stdout.readline()
-                    if not line:
-                        return
-                    try:
-                        ev = json.loads(line.decode("utf-8", "replace"))
-                    except ValueError:
-                        continue
-                    if not isinstance(ev, dict):
-                        continue
-                    events.append(ev)
-                    sid = ev.get("sessionID") or ev.get("sessionId") or sid
-                    etype = ev.get("type", "")
-                    part = ev.get("part") or {}
-                    if etype == "step_start":
-                        step_text = []
-                    elif etype == "text" and isinstance(part, dict):
-                        step_text.append(part.get("text", ""))
-                        last_text = step_text
-                    elif etype == "error" and BUDGET_CODE in json.dumps(ev):
-                        budget = True
-                    self._event("agent_event", task=task_id, stage=stage,
-                                **_summarize(etype, part, ev))
+                with open(log_path, "ab") as agent_log:
+                    while True:
+                        line = await proc.stdout.readline()
+                        if not line:
+                            return
+                        try:
+                            agent_log.write(line)
+                        except OSError:
+                            pass
+                        handle(line)
 
             async def pump_stderr() -> None:
                 assert proc and proc.stderr

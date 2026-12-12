@@ -29,7 +29,7 @@ cd frontend; npm install; npm run build   # control room; `npm run typecheck` fo
 5. The deadline governor gates all work: ship less, never ship red.
 6. Scope fence: no unrelated refactors, renames, reformatting or dependency upgrades.
 7. Every human input is a typed event and goes into telemetry.
-8. Factory files stay in `<repo>/.factory/`, excluded through `.git/info/exclude`. Never edit the target repo's `.gitignore`.
+8. Factory files stay in `<repo>/.factory/`, excluded through `.git/info/exclude`. Never edit the target repo's `.gitignore`. The only exception is the run trail (`TRAIL_DIR`, `TRAIL_DOC`), which the factory commits itself, scrubbed of secrets, and keeps out of its own diffs and reviews.
 9. Every subprocess, retry, model session and wait is bounded by a config value. Add a setting rather than a magic number.
 
 ## Code conventions

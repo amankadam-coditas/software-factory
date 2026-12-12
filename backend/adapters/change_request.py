@@ -22,7 +22,7 @@ import httpx
 
 from ..models import ChangeRequest, Event, utcnow
 
-Channel = Literal["http", "inbox", "poller"]
+Channel = Literal["http", "inbox", "poller", "github"]
 INBOX_POLL_SEC = 2.0
 POLL_SEC = 30.0
 INBOX_SUFFIXES = (".md", ".txt")

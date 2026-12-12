@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -19,7 +21,7 @@ from ..config import Settings
 from ..models import Event, RunState, TelemetrySnapshot, utcnow
 from ..state_store import StateStore
 
-TIMEOUT_S = 10.0
+TIMEOUT_S = 5.0
 OUTBOX_MAX = 500
 DEBOUNCE_S = 0.25
 
@@ -82,6 +84,55 @@ def status_text(snap: TelemetrySnapshot) -> str:
     return "\n".join([head, *(f"{k + ':':<10} {v}" for k, v in rows)])
 
 
+# ---- Factory Floor event protocol -------------------------------------------------------
+FLOOR_STAGES = ["scout", "plan", "build", "verify", "qa", "gate", "listen", "done"]
+FLOOR_NOW: dict[str, str] = {
+    "IDLE": "Starting up", "SCOUT": "Installing and running the baseline tests",
+    "PLAN": "Planning the feature into tasks", "QA": "Writing and running acceptance tests",
+    "GATE": "Second check of the final diff before push",
+    "LISTEN": "Feature shipped; watching for new issues", "DONE": "Finished",
+    "WAITING_FOR_HUMAN": "Waiting for a human answer",
+}
+
+
+def floor_stage(stage: str) -> str | None:
+    s = stage.lower()
+    return "scout" if s == "idle" else (s if s in FLOOR_STAGES else None)
+
+
+def floor_status(stage: str) -> str:
+    return {"WAITING_FOR_HUMAN": "waiting_on_human", "FAILED": "blocked",
+            "LISTEN": "done", "DONE": "done"}.get(stage, "working")
+
+
+def floor_now(snap: TelemetrySnapshot, error: str | None = None) -> str:
+    if snap.stage == "FAILED":
+        text = f"Stopped: {error or snap.stuck_on}"
+    elif snap.stage in ("BUILD", "VERIFY") and snap.current_task_index:
+        verb = "Building" if snap.stage == "BUILD" else "Testing"
+        text = f"{verb} task {snap.current_task_index}/{snap.tasks_total}: {snap.current_task_title}"
+        if snap.stuck_on.startswith("T-") and "fix retry" in snap.stuck_on:
+            text += " (fixing a failed check)"
+    else:
+        text = FLOOR_NOW.get(snap.stage, snap.station)
+    return " ".join(text.split())[:200]
+
+
+def public_repo_url(remote: str) -> str:
+    """A remote URL fit for a public screen: https, no user, password or token."""
+    from urllib.parse import urlsplit, urlunsplit
+    remote = remote.strip()
+    m = re.match(r"^[\w.-]+@([\w.-]+):(.+?)(?:\.git)?$", remote)
+    if m:
+        return f"https://{m.group(1)}/{m.group(2)}"
+    u = urlsplit(remote)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return ""
+    host = u.hostname + (f":{u.port}" if u.port else "")
+    path = u.path[:-4] if u.path.endswith(".git") else u.path
+    return urlunsplit(("https", host, path, "", ""))
+
+
 class NullTelemetry:
     """Stand-in when no reporter is wired."""
     def bind(self, *_a: Any, **_k: Any) -> None:
@@ -115,6 +166,15 @@ class TelemetryReporter:
         self.last_status: int | None = None
         self.last_sent_at: str | None = None
         self.last_error: str | None = None
+        self.agents_active = 0
+        self._floor_started = False          # the pipeline message went through
+        self._floor_status: str | None = None   # status of the last delivered message
+        self._last_post = 0.0                # monotonic time of the last POST
+        self._repo_url: str | None = None    # target repo's public URL, looked up once
+
+    @property
+    def floor(self) -> bool:
+        return (self.settings.TELEMETRY_FORMAT or "").strip().lower() == "factory_floor"
 
     def bind(self, get_state: Callable[[], RunState | None], governor: Any = None) -> None:
         self._get_state = get_state
@@ -165,6 +225,76 @@ class TelemetryReporter:
             human_interventions=state.human_interventions, operator_relayed_crs=relayed,
             change_requests_absorbed=absorbed,
             auto_resolved_escalations=state.auto_resolved_escalations)
+
+    def floor_payload(self, snap: TelemetrySnapshot, reason: str = "heartbeat",
+                      state: RunState | None = None) -> dict[str, Any]:
+        """One Factory Floor event: every message repeats the stages, so any single one is
+        enough for the screen, and counts are running totals."""
+        status = floor_status(snap.stage)
+        reasons = set(reason.split("+"))
+        if "run_end" in reasons or (status == "done" and self._floor_status != "done"):
+            kind, status = "done", "done"
+        elif not self._floor_started:
+            kind = "pipeline"
+        elif "stage_change" in reasons:
+            kind = "stage_change"
+        elif "human_input" in reasons:
+            kind = "human_intervention"
+        else:
+            kind = "heartbeat"
+        body: dict[str, Any] = {"type": kind, "stages": FLOOR_STAGES, "status": status,
+                                "now": floor_now(snap, state.error if state else None),
+                                "agents_active": self.agents_active,
+                                "human_interventions": snap.human_interventions,
+                                "tests": {"passed": snap.tests_current_passed,
+                                          "failed": snap.tests_current_failed}}
+        stage = "done" if kind == "done" else floor_stage(snap.stage)
+        if stage:
+            body["stage"] = stage
+        if snap.tasks_total:
+            body["progress"] = {"done": snap.tasks_done, "total": snap.tasks_total}
+        if kind == "human_intervention" and snap.human_inputs:
+            last = snap.human_inputs[-1]
+            text = f"{last.get('kind', 'input')}: {last.get('summary', '')}" \
+                if isinstance(last, dict) else str(last)
+            body["message"] = " ".join(text.split())[:200]
+        if kind == "done":
+            sha = (snap.latest_pushed_sha or "")[:7]
+            body["message"] = (f"{snap.tasks_done}/{snap.tasks_total} tasks shipped, "
+                               f"{snap.tests_current_passed} tests passing"
+                               + (f", main at {sha}" if sha else ""))[:200]
+        if self.ledger is not None:
+            totals = self.ledger.totals()
+            models = (self.ledger.model_totals() if hasattr(self.ledger, "model_totals")
+                      else {})
+            by_model = []
+            for name, t in sorted(models.items()):
+                row: dict[str, Any] = {"model": name, "input_tokens": t.prompt_tokens,
+                                       "output_tokens": t.completion_tokens,
+                                       "cache_read_tokens": t.cached_tokens}
+                if t.cost_usd > 0:
+                    row["cost_usd"] = round(t.cost_usd, 4)
+                by_model.append(row)
+            body["usage"] = {"llm_calls": totals.calls, "by_model": by_model}
+        if self._repo_url:
+            body["links"] = {"repo": self._repo_url}
+        body.update(self.settings.TELEMETRY_STATIC_FIELDS)
+        return body
+
+    async def _lookup_repo_url(self) -> None:
+        if self._repo_url is not None:
+            return
+        self._repo_url = ""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "git", "remote", "get-url", self.settings.GIT_REMOTE,
+                cwd=str(self.factory_dir.parent), stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL)
+            out, _ = await asyncio.wait_for(proc.communicate(), self.settings.GIT_TIMEOUT_SEC)
+            if proc.returncode == 0:
+                self._repo_url = public_repo_url(out.decode("utf-8", "replace"))
+        except Exception:  # noqa: BLE001 - a link is nice to have
+            pass
 
     def format_payload(self, snap: TelemetrySnapshot) -> dict[str, Any] | str:
         """Shape the snapshot for the event endpoint, from settings only:
@@ -237,6 +367,8 @@ class TelemetryReporter:
                 r = await client.post(self.settings.TELEMETRY_URL, json=payload,
                                       headers=headers, timeout=TIMEOUT_S)
             self.last_status = r.status_code
+            if r.status_code >= 400:
+                self.last_error = f"HTTP {r.status_code}: {r.text[:300]}"
             return r.status_code
         except Exception as e:  # noqa: BLE001 - telemetry must never raise
             self.last_status = None
@@ -272,7 +404,33 @@ class TelemetryReporter:
             self.last_error = f"{type(e).__name__}: {e}"
             return False
 
+    async def _send_floor(self, reason: str) -> bool:
+        """Factory Floor: no outbox (a stale snapshot would overwrite newer totals); a lost
+        message is replaced by the next one, and a lost `done` is retried as `done`."""
+        state = self._get_state()
+        if state is None:
+            return False
+        await self._lookup_repo_url()
+        payload = self.floor_payload(self.snapshot(state), reason, state)
+        gap = self.settings.TELEMETRY_MIN_GAP_SEC - (time.monotonic() - self._last_post)
+        if gap > 0:
+            await asyncio.sleep(gap)
+        self._last_post = time.monotonic()
+        code = await self._post(payload)
+        ok = code is not None and 200 <= code < 300
+        if ok:
+            self._floor_started = True
+            self._floor_status = payload["status"]
+            self.last_sent_at = utcnow().isoformat()
+        elif payload["type"] == "done":
+            self._floor_status = None            # the next send is a `done` again
+        self._emit(status=code, reason=reason, ok=ok, type=payload["type"],
+                   **({} if ok else {"error": self.last_error}))
+        return ok
+
     async def _send_locked(self, reason: str) -> bool:
+        if self.floor:
+            return await self._send_floor(reason)
         state = self._get_state()
         queued = self._read_outbox()
         if state is not None:
@@ -292,6 +450,12 @@ class TelemetryReporter:
             return False
         self._write_outbox([])
         return True
+
+    def _count_agents(self, ev: Event) -> None:
+        if ev.type == "agent_started":
+            self.agents_active += 1
+        elif ev.type == "agent_finished":
+            self.agents_active = max(self.agents_active - 1, 0)
 
     # ---- background loops --------------------------------------------------------------
     async def run_heartbeat(self) -> None:
@@ -314,6 +478,7 @@ class TelemetryReporter:
         try:
             while True:
                 ev = await inbox.get()
+                self._count_agents(ev)
                 reason = TRIGGERS.get(ev.type)
                 if reason is None:
                     continue
@@ -323,6 +488,7 @@ class TelemetryReporter:
                         nxt = await asyncio.wait_for(inbox.get(), self._debounce_s)
                     except asyncio.TimeoutError:
                         break
+                    self._count_agents(nxt)
                     if nxt.type in TRIGGERS:
                         reasons.append(TRIGGERS[nxt.type])
                 await self.send("+".join(dict.fromkeys(reasons)))

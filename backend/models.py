@@ -158,7 +158,7 @@ class TestRun(BaseModel):
 class ChangeRequest(BaseModel):
     id: str
     text: str
-    channel: Literal["http", "inbox", "poller"]
+    channel: Literal["http", "inbox", "poller", "github"]
     operator_relayed: bool = False
     received_at: datetime = Field(default_factory=utcnow)
     absorbed: bool = False
@@ -373,3 +373,25 @@ class ScoutResult(BaseModel):
     def baseline_ran(self) -> bool:
         return any(r.results or r.summary_counts for r in self.baseline_runs.values()) or \
             bool(self.baseline.results)
+
+
+class BrowserPage(BaseModel):
+    path: str
+    via: Literal["goto", "click"] = "goto"
+    status: int | None = None
+    title: str = ""
+    screenshot: str = ""                      # relative to .factory/
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    sign_in_wall: bool = False
+
+
+class BrowserReport(BaseModel):
+    """The factory's own real-browser check of the running app (warnings, never a gate)."""
+    base_url: str = ""
+    pages: list[BrowserPage] = []
+    testids_found: list[str] = []
+    testids_missing: list[str] = []
+    servers: list[str] = []                   # commands started
+    skipped_reason: str | None = None
+    error: str | None = None

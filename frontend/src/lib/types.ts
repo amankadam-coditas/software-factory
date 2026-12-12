@@ -12,7 +12,7 @@ export type TaskDetailDto = {
   events: { ts: string; type: string; data: Record<string, any> }[];
 };
 export type ChangeRequest = {
-  id: string; text: string; channel?: "http" | "inbox" | "poller"; operator_relayed?: boolean;
+  id: string; text: string; channel?: "http" | "inbox" | "poller" | "github"; operator_relayed?: boolean;
   received_at?: string; absorbed_at?: string | null; failed?: boolean; absorbed?: boolean; planned?: boolean;
   task_ids?: string[]; cancelled_task_ids?: string[]; error?: string | null;
 };

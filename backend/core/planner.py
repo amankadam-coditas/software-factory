@@ -14,11 +14,12 @@ from pydantic import ValidationError
 from ..adapters.skills import CompiledStandards
 from ..config import Settings
 from ..models import (ContractToken, DeltaPlanOutput, Event, Plan, PlanOutput, RunState,
-                      ScoutResult, Spec, Task)
+                      ScoutResult, Spec, StackInfo, Task)
 from . import opencode_runner
 from .contract_tokens import extract, missing_from
 from .opencode_runner import AgentResult
 from .prompting import render
+from .test_results import is_under
 
 MIN_TASKS, MAX_TASKS = 2, 6
 # Task fields the orchestrator owns; the plan agent never sees or sets them.
@@ -91,7 +92,68 @@ def normalize(out: PlanOutput, origin: str | None = None) -> PlanOutput:
     return out
 
 
-def check_plan(out: PlanOutput, tokens: list[ContractToken]) -> list[str]:
+def untested_roots(stacks: list[StackInfo] | None) -> list[str]:
+    """Roots of stacks with no test runner: their tasks are proven by build/typecheck only."""
+    return [st.root for st in stacks or [] if not st.test_cmd]
+
+
+DOC_SUFFIXES = (".md", ".mdx", ".rst", ".txt")
+
+
+def is_docs_only(task: Task) -> bool:
+    return bool(task.target_files) and all(f.lower().endswith(DOC_SUFFIXES)
+                                           for f in task.target_files)
+
+
+def readme_path(repo: Path) -> str:
+    """The top-level README's real name (the listing, not a case-blind lookup)."""
+    try:
+        names = {p.name.lower(): p.name for p in Path(repo).iterdir() if p.is_file()}
+    except OSError:
+        names = {}
+    for want in ("readme.md", "readme.mdx", "readme.rst", "readme.txt", "readme"):
+        if want in names:
+            return names[want]
+    return "README.md"
+
+
+def with_readme_task(tasks: list[Task], repo: Path, summary: str) -> list[Task]:
+    """The hand-in includes an updated README: unless a task already edits it, add a last
+    docs-only task that documents the feature."""
+    readme = readme_path(repo)
+    if any(f.lower() == readme.lower() for t in tasks for f in t.target_files):
+        return tasks
+    n = 1 + max((int(t.id[2:]) for t in tasks if t.id[2:].isdigit()), default=0)
+    doc = Task(id=f"T-{n:02d}", title="Document the feature in the README",
+               description=(f"Update {readme} so a reader learns the new feature: what it does "
+                            f"({' '.join(summary.split())[:300]}), its API endpoints and "
+                            "request/response shapes, the screens and how to reach them, and "
+                            "any new commands or settings. Keep the existing sections; add or "
+                            "extend a section for this feature. Change no other file."),
+               target_files=[readme], test_targets=[],
+               depends_on=[t.id for t in tasks])
+    return [*tasks, doc]
+
+
+def needs_test_targets(task: Task, stacks: list[StackInfo] | None) -> bool:
+    """A task must name test targets unless it only edits docs, or every file it touches
+    lies in a stack that has no test runner (for example a frontend with only a build)."""
+    if is_docs_only(task):
+        return False
+    if not stacks or not task.target_files:
+        return True
+
+    def tested(path: str) -> bool:
+        owners = [st for st in stacks if is_under(path, st.root)]
+        if not owners:
+            return True
+        return bool(max(owners, key=lambda st: len(st.root.strip("."))).test_cmd)
+
+    return any(tested(f) for f in task.target_files)
+
+
+def check_plan(out: PlanOutput, tokens: list[ContractToken],
+               stacks: list[StackInfo] | None = None) -> list[str]:
     errors: list[str] = []
     n = len(out.tasks)
     if not MIN_TASKS <= n <= MAX_TASKS:
@@ -102,7 +164,7 @@ def check_plan(out: PlanOutput, tokens: list[ContractToken]) -> list[str]:
         errors.append(f"duplicate task ids: {dupes}")
     seen: set[str] = set()
     for t in out.tasks:
-        if not t.test_targets:
+        if not t.test_targets and needs_test_targets(t, stacks):
             errors.append(f"task {t.id} has no test_targets")
         if not t.target_files:
             errors.append(f"task {t.id} has no target_files")
@@ -119,7 +181,8 @@ def check_plan(out: PlanOutput, tokens: list[ContractToken]) -> list[str]:
     return errors
 
 
-def _parse(result: AgentResult, tokens: list[ContractToken]) -> tuple[PlanOutput | None, list[str]]:
+def _parse(result: AgentResult, tokens: list[ContractToken],
+           stacks: list[StackInfo] | None = None) -> tuple[PlanOutput | None, list[str]]:
     obj = None
     for text in _agent_texts(result):
         obj = extract_last_json_object(text or "")
@@ -134,7 +197,7 @@ def _parse(result: AgentResult, tokens: list[ContractToken]) -> tuple[PlanOutput
         out = normalize(PlanOutput.model_validate(obj))
     except ValidationError as e:
         return None, [f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors()[:20]]
-    return out, check_plan(out, tokens)
+    return out, check_plan(out, tokens, stacks)
 
 
 REPAIR = """Your plan was rejected by the factory's validator:
@@ -164,19 +227,20 @@ async def plan(feature: str, scout: ScoutResult, standards: CompiledStandards,
         "(no repository map; explore the repository yourself)"
     prompt = render("plan.md", feature=feature.strip(), tokens=tokens, repo_map=repo_map,
                     standards_summary=standards.summary, standards_rules=standards.rules,
+                    untested_roots=untested_roots(scout.stacks),
                     schema=json.dumps(plan_schema(), indent=1))
 
     result = await opencode_runner.run_agent(
         prompt, agent="plan", tier="coding", repo=repo, task_id="PLAN", stage="PLAN",
-        timeout_s=settings.TASK_TIMEOUT_SEC)
-    out, errors = _parse(result, tokens)
+        timeout_s=settings.PLAN_TIMEOUT_SEC)
+    out, errors = _parse(result, tokens, scout.stacks)
     if errors:
         log("plan_rejected", errors=errors, attempt=1)
         result = await opencode_runner.run_agent(
             REPAIR.format(errors="\n".join(f"- {e}" for e in errors)), agent="plan",
             tier="coding", repo=repo, task_id="PLAN", stage="PLAN",
-            timeout_s=settings.TASK_TIMEOUT_SEC, session_id=result.session_id)
-        out2, errors2 = _parse(result, tokens)
+            timeout_s=settings.PLAN_TIMEOUT_SEC, session_id=result.session_id)
+        out2, errors2 = _parse(result, tokens, scout.stacks)
         if out2 is not None or out is None:
             out, errors = out2, errors2
         if errors:
@@ -206,6 +270,8 @@ async def plan(feature: str, scout: ScoutResult, standards: CompiledStandards,
         for t in tasks:
             t.depends_on = ["T-00", *t.depends_on]
         tasks.insert(0, dep)
+    if settings.README_TASK:
+        tasks = with_readme_task(tasks, repo, out.feature_summary)
 
     spec = Spec(feature_summary=out.feature_summary, scope_in=out.scope_in,
                 scope_out=out.scope_out, acceptance=out.acceptance, contracts=out.contracts,
@@ -272,8 +338,9 @@ MAX_REPLAN_TASKS = 3
 class DeltaContext:
     """What delta planning needs from the run, gathered by the orchestrator."""
     def __init__(self, state: RunState, *, git_log: str, factory_tests: list[str],
-                 original_tests: set[str]) -> None:
+                 original_tests: set[str], stacks: list[StackInfo] | None = None) -> None:
         self.state = state
+        self.stacks = list(stacks or [])
         self.git_log = git_log
         self.factory_tests = sorted(factory_tests)
         self.original_tests = set(original_tests)
@@ -300,7 +367,7 @@ def check_delta(out: DeltaPlanOutput, tokens: list[ContractToken], ctx: DeltaCon
         errors.append(f"task ids already used by existing tasks: {reused}; use new ids")
     seen: set[str] = set()
     for t in out.tasks:
-        if not t.test_targets:
+        if not t.test_targets and needs_test_targets(t, ctx.stacks):
             errors.append(f"task {t.id} has no test_targets")
         if not t.target_files:
             errors.append(f"task {t.id} has no target_files")
@@ -395,10 +462,11 @@ async def delta_plan(request: str, ctx: DeltaContext, settings: Settings, *, rep
                     origin=origin, tokens=tokens, spec=spec_text,
                     tasks_json=_tasks_brief(st.tasks), git_log=git_log.strip(),
                     factory_tests=ctx.factory_tests, next_id=next_task_id(st.tasks),
+                    untested_roots=untested_roots(ctx.stacks),
                     schema=json.dumps(schema, indent=1))
 
     run_kw = dict(agent="plan", tier="coding", repo=repo, task_id=label, stage="PLAN",
-                  timeout_s=settings.TASK_TIMEOUT_SEC, cr_task=origin != "initial")
+                  timeout_s=settings.PLAN_TIMEOUT_SEC, cr_task=origin != "initial")
     result = await opencode_runner.run_agent(prompt, **run_kw)
     out, errors = _parse_delta(result, tokens, ctx, origin, max_tasks)
     if errors:

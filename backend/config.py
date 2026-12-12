@@ -38,9 +38,11 @@ class Settings(BaseSettings):
     MAX_TURNS_PER_TASK: int = 18
     MAX_TOKENS_PER_TASK: int = 80000
     TASK_TIMEOUT_SEC: int = 240
+    PLAN_TIMEOUT_SEC: int = 480             # planning reads the whole repo; it needs longer
     MAX_FIX_RETRIES: int = 2
     QA_FIX_ROUNDS: int = 3          # builder rounds against failing spec tests in QA
     QA_MAX_ROUNDS: int = 2          # QA passes per HEAD when the gate finds no tests
+    README_TASK: bool = True        # plan ends with a docs task that updates the README
     PROMPT_ARG_MAX_CHARS: int = 8000
     DIFF_TOLERANCE_FILES: int = 2
     ERROR_EXCERPT_MAX_LINES: int = 80
@@ -53,6 +55,10 @@ class Settings(BaseSettings):
     CR_EXPECTED: bool = True
     CR_INTERRUPT_WINDOW_SEC: int = 60
     CR_POLL_URL: str = ""
+    GITHUB_ISSUES: bool = True              # new open issues in the target repo become CRs
+    GITHUB_ISSUES_POLL_SEC: int = 30
+    GITHUB_ISSUES_INCLUDE_EXISTING: bool = False    # also build issues open at run start
+    GITHUB_ISSUES_MAX: int = 50             # issues read per poll
     LEAN_MIN: int = 25          # minutes before the effective freeze
     WRAP_UP_MIN: int = 15
     LOCKDOWN_MIN: int = 8
@@ -62,8 +68,15 @@ class Settings(BaseSettings):
     GIT_REMOTE: str = "origin"
     AUTO_PUSH: bool = True
     GIT_TIMEOUT_SEC: int = 120
+    CLONE_TIMEOUT_SEC: int = 300
     REPORT_BRANCH: str = "forgeline-run-report"   # run trail pushed here; empty disables it
     REPORT_MAX_BYTES: int = 2_000_000             # per log file on the report branch
+    # Run trail committed to the target branch (judged from main): logs, prompts and agent
+    # output under TRAIL_DIR, plus a generated TRAIL_DOC. Empty TRAIL_DIR disables it.
+    TRAIL_DIR: str = "factory-logs"
+    TRAIL_DOC: str = "FACTORY.md"
+    TRAIL_FILE_MAX_BYTES: int = 1_000_000         # newest part of each file
+    TRAIL_MAX_BYTES: int = 20_000_000             # whole trail; oldest agent logs dropped first
 
     # Tests
     INSTALL_TIMEOUT_SEC: int = 300
@@ -71,18 +84,29 @@ class Settings(BaseSettings):
     TEST_TIMEOUT_SEC: int = 600
     VERIFY_BUILD: bool = True       # use the stack's build script as a gate if green at baseline
     BUILD_TIMEOUT_SEC: int = 300
+    # Real-browser check of the running app before the trail is committed (warnings only)
+    BROWSER_CHECK: bool = True
+    BROWSER_CHANNEL: str = "chrome"     # installed Chrome; empty = Playwright's own Chromium
+    BROWSER_START_TIMEOUT_SEC: int = 120    # dev servers up and serving HTML
+    BROWSER_PAGE_TIMEOUT_SEC: int = 20
+    BROWSER_MAX_PAGES: int = 6
 
     # Standards checks
     AUTH_DEPENDENCY_NAME: str = ""
     UI_LIBRARY_IMPORT: str = ""
     BRAND_TOKENS_ONLY: bool = False
+    # Agent rules a UI library ships inside its package, found after install. Globs are
+    # relative to the repo root and to each package root; comma separated; empty disables.
+    UI_KIT_RULES_GLOB: str = "node_modules/@*/*/agents/llms.txt,node_modules/*/agents/llms.txt"
+    UI_KIT_EXCERPT_CHARS: int = 3000    # of each rules file, quoted in UI prompts
 
     # Telemetry
     TELEMETRY_URL: str = ""
     TELEMETRY_API_KEY: str = ""
-    TELEMETRY_INTERVAL_SEC: int = 120
+    TELEMETRY_INTERVAL_SEC: int = 60
     TEAM_NAME: str = ""
-    TELEMETRY_FORMAT: str = "json"              # json | status_text | both
+    TELEMETRY_FORMAT: str = "json"      # json | status_text | both | factory_floor
+    TELEMETRY_MIN_GAP_SEC: float = 2.5  # factory_floor: at most 24 POSTs a minute (limit 30)
     TELEMETRY_FIELD_MAP: dict[str, str] = {}    # snapshot key -> sent key; when set, only these
     TELEMETRY_STATIC_FIELDS: dict[str, Any] = {}    # constant fields added to every JSON payload
     TELEMETRY_EXTRA_HEADERS: dict[str, str] = {}

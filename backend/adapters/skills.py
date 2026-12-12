@@ -507,3 +507,99 @@ def run_checks(diff: str, repo: Path, settings: Settings | None = None,
     finally:
         if token is not None:
             _ACTIVE.reset(token)
+
+
+# ---- UI library agent rules ------------------------------------------------------------
+UI_KIT_FILES = ["**/*.tsx", "**/*.jsx", "**/*.css", "**/*.scss", "**/*.vue", "**/*.svelte"]
+
+
+@dataclass
+class UiKit:
+    package: str          # npm package name, read from the path
+    rules_path: str       # repo-relative, "/" separated
+    full_path: str        # sibling llms-full.txt, or "" when absent
+    root: str             # package root the library was found under, "." for the top
+
+
+def _package_of(rel: PurePosixPath) -> str:
+    parts = rel.parts
+    i = max(k for k, p in enumerate(parts) if p == "node_modules")
+    name = parts[i + 1]
+    return f"{name}/{parts[i + 2]}" if name.startswith("@") else name
+
+
+def find_ui_kits(repo: Path, roots: list[str], settings: Settings | None = None) -> list[UiKit]:
+    """UI libraries whose installed package ships agent rules, one per package name.
+    Looked up under the repo root and every package root, after install."""
+    cfg = settings or _cfg()
+    globs = [g.strip() for g in cfg.UI_KIT_RULES_GLOB.split(",") if g.strip()]
+    repo = Path(repo)
+    out: dict[str, UiKit] = {}
+    for root in dict.fromkeys(["."] + [r or "." for r in roots]):
+        base = repo / root
+        for g in globs:
+            try:
+                hits = sorted(base.glob(g))
+            except (OSError, ValueError):
+                continue
+            for hit in hits:
+                if not hit.is_file():
+                    continue
+                rel = PurePosixPath(hit.relative_to(repo).as_posix())
+                pkg = _package_of(rel)
+                if pkg in out:
+                    continue
+                full = hit.with_name("llms-full.txt")
+                out[pkg] = UiKit(package=pkg, rules_path=str(rel),
+                                 full_path=(PurePosixPath(full.relative_to(repo).as_posix())
+                                            .as_posix() if full.is_file() else ""),
+                                 root=root)
+    return list(out.values())
+
+
+def ui_kit_rule(kit: UiKit, repo: Path, n: int, excerpt_chars: int) -> StandardsRule:
+    try:
+        excerpt = (Path(repo) / kit.rules_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        excerpt = ""
+    excerpt = excerpt.strip()
+    if len(excerpt) > excerpt_chars:
+        excerpt = excerpt[:excerpt_chars].rstrip() + "\n[... read the file for the rest]"
+    full = f" and `{kit.full_path}` (complete reference)" if kit.full_path else ""
+    text = (f"Every screen uses the UI library `{kit.package}`; new screens must too. Before "
+            f"writing or changing any screen, read its agent rules: `{kit.rules_path}`{full}. "
+            f"Build screens from its components and their documented props only. Never "
+            f"restyle its components: no className, style or CSS overrides on them, no "
+            f"wrappers that change their look, no other UI library.")
+    if excerpt:
+        text += f"\nIts rules file begins:\n{excerpt}"
+    prefix = "" if kit.root in ("", ".") else kit.root.rstrip("/") + "/"
+    return StandardsRule(id=f"UI-KIT-{n}", area="ui", text=text,
+                         applies_to=[prefix + g for g in UI_KIT_FILES])
+
+
+def with_ui_kits(standards: CompiledStandards, repo: Path, roots: list[str],
+                 settings: Settings | None = None) -> tuple[CompiledStandards, list[UiKit]]:
+    """`standards` plus one `ui` rule per UI library that ships agent rules, and a WARNING
+    check against raw form elements in new screens. Idempotent."""
+    cfg = settings or _cfg()
+    kits = find_ui_kits(repo, roots, cfg)
+    if not kits:
+        return standards, []
+    have = {r.id for r in standards.rules}
+    new = [ui_kit_rule(k, repo, i, cfg.UI_KIT_EXCERPT_CHARS) for i, k in enumerate(kits, 1)]
+    new = [r for r in new if r.id not in have]
+    rules = list(standards.rules) + new
+    checks = list(standards.checks)
+    if not any(c.id == "ui-kit-raw-element" for c in checks):
+        checks.append(PackCheck(
+            id="ui-kit-raw-element", kind="forbid_pattern", files="**/*.{tsx,jsx}",
+            pattern=r"<(button|input|select|textarea|table)\b", severity="WARNING", area="ui",
+            message="raw HTML control in a screen; use the UI library's component: "
+                    + ", ".join(k.package for k in kits)))
+    note = "UI libraries with agent rules: " + ", ".join(
+        f"{k.package} ({k.rules_path})" for k in kits) + ". Plan screens with them."
+    summary = (standards.summary + "\n" + note).strip() if standards.summary else \
+        (_summarize(rules, standards.dependencies) + "\n" + note).strip()
+    return standards.model_copy(update={"rules": rules, "checks": checks,
+                                        "summary": summary}), kits

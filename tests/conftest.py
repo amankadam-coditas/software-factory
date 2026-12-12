@@ -25,6 +25,11 @@ def make_settings(**overrides) -> Settings:
         MODEL_FAST="model-fast",
         UPSTREAM_RPM=0,
         MAX_RETRIES_BEFORE_FALLBACK=2,
+        # Older tests script exact commit logs; the trail and README task have their own.
+        TRAIL_DIR="",
+        README_TASK=False,
+        GITHUB_ISSUES=False,
+        BROWSER_CHECK=False,
     )
     base.update(overrides)
     return Settings(_env_file=None, **base)

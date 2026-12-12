@@ -1,11 +1,13 @@
 """ForgeLine CLI entrypoint.
 
   serve [--repo PATH]                       start the server only (UI, proxy, API)
-  preflight --repo PATH [--json]            check models, push, freeze, telemetry, skills,
+  preflight --repo PATH [--clone URL] [--json]
+                                            check models, push, freeze, telemetry, skills,
                                             OpenCode and budgets; non-zero exit on any fail
-  run --repo PATH --feature FILE [--dark] [--no-listen]
-                                            start the server and a new run; it then
-                                            listens for change requests until the freeze
+  run --repo PATH --feature FILE [--clone URL] [--dark] [--no-listen]
+                                            start the server and a new run (cloning URL
+                                            into PATH first); it then listens for change
+                                            requests and GitHub issues until the freeze
   resume --repo PATH                        continue from .factory/state.json
   cr --repo PATH (--text TEXT | --file FILE) drop a change request into the inbox
   export --repo PATH --out FILE.zip         bundle .factory/ (reports, logs, ledger) for judges
@@ -61,6 +63,23 @@ async def _serve(ctx, orchestrate=None) -> int:
     return code
 
 
+def _ensure_checkout(args) -> int:
+    """Clone --clone URL into --repo when asked; 0 when --repo is a git checkout."""
+    repo = Path(args.repo).resolve()
+    url = getattr(args, "clone", None)
+    if url and not (repo / ".git").exists():
+        from backend.config import get_settings
+        from backend.core.clone import clone_repo
+        ok, msg = asyncio.run(clone_repo(url, repo, get_settings().CLONE_TIMEOUT_SEC))
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        if not ok:
+            return 2
+    if not (repo / ".git").exists():
+        print(f"{repo} is not a git repository", file=sys.stderr)
+        return 2
+    return 0
+
+
 def _cmd_serve(args) -> int:
     from backend.app import build_context
     from backend.config import get_settings
@@ -85,10 +104,9 @@ def _cmd_preflight(args) -> int:
     from backend import preflight
     from backend.config import get_settings
 
-    repo = Path(args.repo).resolve()
-    if not (repo / ".git").exists():
-        print(f"{repo} is not a git repository", file=sys.stderr)
+    if _ensure_checkout(args):
         return 2
+    repo = Path(args.repo).resolve()
     checks = asyncio.run(preflight.run_preflight(get_settings(), repo))
     print(preflight.to_json(checks) if args.json else preflight.render(checks))
     return 0 if all(c.ok for c in checks) else 1
@@ -100,10 +118,9 @@ def _cmd_run(args, resume: bool = False) -> int:
     from backend.core.orchestrator import build_orchestrator
 
     settings = get_settings()
-    repo = Path(args.repo).resolve()
-    if not (repo / ".git").exists():
-        print(f"{repo} is not a git repository", file=sys.stderr)
+    if _ensure_checkout(args):
         return 2
+    repo = Path(args.repo).resolve()
     if getattr(args, "dark", False):
         settings.DARK_FACTORY_MODE = True
     ctx = build_context(settings, repo / ".factory", repo=repo)
@@ -169,10 +186,12 @@ def main(argv: list[str] | None = None) -> int:
     pf = sub.add_parser("preflight")
     pf.add_argument("--repo", required=True)
     pf.add_argument("--json", action="store_true", help="print the checks as JSON")
+    pf.add_argument("--clone", help="git URL or owner/name to clone into --repo first")
     r = sub.add_parser("run")
     r.add_argument("--repo", required=True)
     r.add_argument("--feature", required=True)
     r.add_argument("--dark", action="store_true")
+    r.add_argument("--clone", help="git URL or owner/name to clone into --repo first")
     r.add_argument("--no-listen", action="store_true",
                    help="exit once the build is idle instead of waiting for change requests")
     rs = sub.add_parser("resume")

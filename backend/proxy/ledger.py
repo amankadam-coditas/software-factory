@@ -53,6 +53,7 @@ class Ledger:
         self._all = LedgerTotals()
         self._totals = LedgerTotals()
         self._tasks: dict[str, TaskUsage] = {}
+        self._models: dict[str, LedgerTotals] = {}
         self._replay()
 
     def _entries(self) -> list[LedgerEntry]:
@@ -68,6 +69,7 @@ class Ledger:
 
     def _replay(self) -> None:
         self._all, self._totals, self._tasks = LedgerTotals(), LedgerTotals(), {}
+        self._models = {}
         for e in self._entries():
             self._apply(e)
 
@@ -91,6 +93,8 @@ class Ledger:
         if not self._in_run(e):
             return
         self._add(self._totals, e)
+        if e.model:
+            self._add(self._models.setdefault(e.model, LedgerTotals()), e)
         u = self._tasks.setdefault(e.task_id, TaskUsage(task_id=e.task_id))
         u.turns += 1
         u.prompt_tokens += e.prompt_tokens
@@ -119,6 +123,11 @@ class Ledger:
         """The current run's usage: what the budget is checked against."""
         with self._lock:
             return self._totals.model_copy()
+
+    def model_totals(self) -> dict[str, LedgerTotals]:
+        """The current run's usage per upstream model."""
+        with self._lock:
+            return {m: t.model_copy() for m, t in self._models.items()}
 
     def project_totals(self) -> LedgerTotals:
         """Every run of the project."""
