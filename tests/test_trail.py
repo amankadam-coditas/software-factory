@@ -75,7 +75,6 @@ def test_trail_files_hold_logs_prompts_and_factory_md(tmp_path):
     assert "Stats count only active cards." in doc
     assert "T-01 needed 1 fix round(s): typecheck failed: TS2304" in doc
     assert "restart: resumed" in doc and "Baseline before any change: 50" in doc
-    assert "coditas" not in doc.lower()
 
 
 def test_trail_is_bounded_and_says_what_it_left_out(tmp_path):

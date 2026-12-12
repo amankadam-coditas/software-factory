@@ -440,23 +440,23 @@ async def test_qa_fix_round_that_breaks_a_test_is_rolled_back_and_gap_recorded(h
 
 
 # ---- pack-driven checks -------------------------------------------------------------------
-PACK_MD = '''# Potato login
+PACK_MD = '''# Sign-in pack
 
-- Every new route must be wrapped in `PotatoGuard`.
+- Every new route must be wrapped in `AuthGuard`.
 
 ```forgeline-checks
-- id: potato-login
+- id: auth-login
   kind: require_pattern
   area: auth
   files: "frontend/src/**/*.{tsx,jsx}"
   when: "<Route\\\\b"
-  pattern: "PotatoGuard"
-  message: "New routes must be wrapped in PotatoGuard"
-- id: sunset-ui
+  pattern: "AuthGuard"
+  message: "New routes must be wrapped in AuthGuard"
+- id: ui-kit-only
   kind: forbid_pattern
   files: "**/*.{tsx,jsx}"
   pattern: "<(button|input)\\\\b"
-  message: "Use Sunset UI components"
+  message: "Use the UI kit components"
 - id: no-axios
   kind: forbid_import
   files: "**/*.ts"
@@ -474,14 +474,14 @@ def _diff(file: str, lines: list[str]) -> str:
 
 
 def test_pack_checks_load_from_nested_skill_folders(tmp_path):
-    (tmp_path / "potato-auth").mkdir()
-    (tmp_path / "potato-auth" / "SKILL.md").write_text(PACK_MD, encoding="utf-8")
+    (tmp_path / "auth-pack").mkdir()
+    (tmp_path / "auth-pack" / "SKILL.md").write_text(PACK_MD, encoding="utf-8")
     (tmp_path / "_ignored").mkdir()
     (tmp_path / "_ignored" / "x.md").write_text("- Always use foo.\n", encoding="utf-8")
     std = load_standards(tmp_path)
-    assert [c.id for c in std.checks] == ["potato-login", "sunset-ui", "no-axios"]
+    assert [c.id for c in std.checks] == ["auth-login", "ui-kit-only", "no-axios"]
     assert any("check 4 skipped" in w for w in std.warnings)       # bad regex, not fatal
-    assert any("PotatoGuard" in r.text for r in std.rules)
+    assert any("AuthGuard" in r.text for r in std.rules)
     assert not any("foo" in r.text for r in std.rules)
 
 
@@ -497,9 +497,9 @@ def test_pack_checks_find_violations(tmp_path):
     (tmp_path / api).write_text("import axios from 'axios'\n", encoding="utf-8")
     diff = _diff(app, lines) + _diff(api, ["import axios from 'axios'"])
     found = {(f.rule_id, f.file, f.line) for f in run_checks(diff, tmp_path, make_settings(), std)}
-    assert found == {("potato-login", app, 1), ("sunset-ui", app, 2), ("no-axios", api, 1)}
+    assert found == {("auth-login", app, 1), ("ui-kit-only", app, 2), ("no-axios", api, 1)}
     # guarded route passes; a file without a route is not asked for the guard
-    ok = ["export const A = () => <PotatoGuard><Route path='/p' /></PotatoGuard>"]
+    ok = ["export const A = () => <AuthGuard><Route path='/p' /></AuthGuard>"]
     (tmp_path / app).write_text(ok[0], encoding="utf-8")
     other = "frontend/src/util.tsx"
     found2 = {f.rule_id for f in run_checks(_diff(app, ok) + _diff(other, ["export const x = 1"]),

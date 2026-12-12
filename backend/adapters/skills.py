@@ -263,7 +263,7 @@ def load_standards(skills_dir: Path) -> CompiledStandards:
         summary = _compile_yaml(yml, rules, deps, checks, warnings)
     else:
         counters: dict[str, int] = {}
-        # Packs often arrive as one folder per skill (`potato-auth/SKILL.md`): read nested
+        # Packs often arrive as one folder per skill (`auth-pack/SKILL.md`): read nested
         # Markdown too, skipping any folder below the pack root whose name starts with `_`.
         for md in sorted(skills_dir.rglob("*.md")):
             rel = md.relative_to(skills_dir).parts

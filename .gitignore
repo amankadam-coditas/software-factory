@@ -6,3 +6,7 @@ __pycache__/
 .factory/
 node_modules/
 projects.json
+
+# local editor and launch settings
+.claude/launch.json
+.vscode/
