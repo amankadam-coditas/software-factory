@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { Check, ChevronRight, CircleAlert, GitPullRequestArrow } from "lucide-react";
+import { useMemo, useRef, useState } from "react";
+import { Check, ChevronRight, CircleAlert, FileUp, GitPullRequestArrow } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -10,11 +10,12 @@ import { cn } from "@/lib/cn";
 import type { FactoryEvent } from "@/lib/events";
 import { sentence } from "@/lib/format";
 import { sendChangeRequest } from "@/lib/api";
+import { FILE_ACCEPT, fileText } from "@/lib/fileText";
 import type { ChangeRequest, Task, Tone } from "@/lib/types";
 import { EventRow } from "./EventList";
 
 const FINAL = new Set(["DONE", "CANCELLED", "SKIPPED", "FAILED"]);
-const CHANNEL: Record<string, string> = { http: "Control room", inbox: "Inbox folder", poller: "Remote poller" };
+const CHANNEL: Record<string, string> = { http: "Control room", inbox: "Inbox folder", poller: "Remote poller", github: "GitHub issue" };
 const STEPS = ["Received", "Planned", "Built", "Absorbed"] as const;
 
 type Life = { step: number; failed: boolean; label: string; tone: Tone; hint?: string };
@@ -123,6 +124,12 @@ export function ChangeRequestsCard({ crs, tasks = [], events = [], onOpenTask }:
     } catch (e) { setMsg({ ok: false, t: "Failed: " + (e as Error).message }); }
     setBusy(false);
   };
+  const file = useRef<HTMLInputElement>(null);
+  const loadFile = async (f?: File) => {
+    if (!f) return;
+    try { setText(await fileText(f)); setMsg({ ok: true, t: `Loaded ${f.name}; check it, then submit.` }); }
+    catch (e) { setMsg({ ok: false, t: (e as Error).message }); }
+  };
   const rows = useMemo(() => crs.slice().reverse().map((c) => ({ c, life: lifecycle(c, tasks, events) })), [crs, tasks, events]);
   const active = rows.filter((r) => !r.c.absorbed && !r.c.failed).length;
   return (
@@ -136,6 +143,9 @@ export function ChangeRequestsCard({ crs, tasks = [], events = [], onOpenTask }:
         <div className="flex items-center gap-2">
           <Button disabled={busy || !text.trim()} onClick={submit}>Submit</Button>
           <span className="text-caption text-muted-foreground">Ctrl + Enter to submit</span>
+          <Button size="xs" variant="ghost" onClick={() => file.current?.click()}><FileUp />Load from file</Button>
+          <input ref={file} type="file" accept={FILE_ACCEPT} className="hidden" aria-label="Load a change request from a file"
+            onChange={(e) => { void loadFile(e.target.files?.[0]); e.target.value = ""; }} />
           {msg && <span role="status" className={msg.ok ? "ml-auto text-label text-muted-foreground" : "ml-auto text-label text-destructive"}>{msg.t}</span>}
         </div>
       </CardContent>

@@ -98,6 +98,11 @@ class ChangeRequestIn(BaseModel):
     operator_relayed: bool = True
 
 
+class DocIn(BaseModel):
+    name: str = ""
+    data_base64: str
+
+
 class ProjectIn(BaseModel):
     path: str
 
@@ -479,6 +484,25 @@ def create_app(ctx: AppContext) -> FastAPI:
     async def usage(run: str | None = None) -> Any:
         """Spend per model and failover routes: one run (`?run=<id>` or `current`), else all."""
         return await asyncio.to_thread(read_usage, ctx.factory_dir, run, ctx.store.load())
+
+    @app.post("/api/extract-text")
+    async def extract_doc_text(body: DocIn) -> Any:
+        """A loaded file (PDF or text) as plain text, for the operator to check and send."""
+        import base64
+        import binascii
+        from .adapters.doc_text import DocTextError, extract_text
+        try:
+            data = base64.b64decode(body.data_base64, validate=True)
+        except (binascii.Error, ValueError):
+            raise HTTPException(422, "data_base64 is not base64")
+        if len(data) > ctx.settings.DOC_MAX_BYTES:
+            raise HTTPException(413, f"file is over {ctx.settings.DOC_MAX_BYTES} bytes")
+        try:
+            text = await asyncio.to_thread(extract_text, body.name, data,
+                                           ctx.settings.DOC_MAX_CHARS)
+        except DocTextError as e:
+            raise HTTPException(422, str(e))
+        return {"text": text, "chars": len(text)}
 
     @app.post("/api/change-request")
     async def change_request(body: ChangeRequestIn) -> Any:

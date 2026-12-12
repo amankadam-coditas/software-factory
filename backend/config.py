@@ -80,6 +80,7 @@ class Settings(BaseSettings):
 
     # Tests
     INSTALL_TIMEOUT_SEC: int = 300
+    PNPM_STRICT_DEP_BUILDS: bool = False    # false: skipped build scripts warn, as in pnpm 10
     FULL_SUITE_MAX_SEC: int = 90
     TEST_TIMEOUT_SEC: int = 600
     VERIFY_BUILD: bool = True       # use the stack's build script as a gate if green at baseline
@@ -90,6 +91,10 @@ class Settings(BaseSettings):
     BROWSER_START_TIMEOUT_SEC: int = 120    # dev servers up and serving HTML
     BROWSER_PAGE_TIMEOUT_SEC: int = 20
     BROWSER_MAX_PAGES: int = 6
+    BROWSER_PREPARE: bool = True        # .env from .env.example, db:up, db:reset or migrate+seed
+    BROWSER_PREP_TIMEOUT_SEC: int = 240     # per preparation script
+    BROWSER_LOGIN_EMAIL: str = ""       # empty: taken from "email / password" in README or seed
+    BROWSER_LOGIN_PASSWORD: str = ""
 
     # Standards checks
     AUTH_DEPENDENCY_NAME: str = ""
@@ -97,8 +102,9 @@ class Settings(BaseSettings):
     BRAND_TOKENS_ONLY: bool = False
     # Agent rules a UI library ships inside its package, found after install. Globs are
     # relative to the repo root and to each package root; comma separated; empty disables.
-    UI_KIT_RULES_GLOB: str = "node_modules/@*/*/agents/llms.txt,node_modules/*/agents/llms.txt"
-    UI_KIT_EXCERPT_CHARS: int = 3000    # of each rules file, quoted in UI prompts
+    UI_KIT_RULES_GLOB: str = ("node_modules/@*/*/agents/llms.txt,node_modules/@*/*/agents/rules.md,"
+                              "node_modules/*/agents/llms.txt,node_modules/*/agents/rules.md")
+    UI_KIT_EXCERPT_CHARS: int = 4500    # of each rules file, quoted in UI prompts
 
     # Telemetry
     TELEMETRY_URL: str = ""
@@ -110,6 +116,10 @@ class Settings(BaseSettings):
     TELEMETRY_FIELD_MAP: dict[str, str] = {}    # snapshot key -> sent key; when set, only these
     TELEMETRY_STATIC_FIELDS: dict[str, Any] = {}    # constant fields added to every JSON payload
     TELEMETRY_EXTRA_HEADERS: dict[str, str] = {}
+
+    # Documents loaded in the control room (problem statement, change requests)
+    DOC_MAX_BYTES: int = 10_000_000
+    DOC_MAX_CHARS: int = 20000
 
     # Autonomy
     DARK_FACTORY_MODE: bool = True
@@ -148,4 +158,15 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    s = Settings()
+    apply_process_env(s)
+    return s
+
+
+def apply_process_env(s: Settings) -> None:
+    """Settings that act through the environment of every child (scout installs, agents,
+    test runs, dev servers). pnpm 11 fails an install over skipped dependency build scripts
+    that pnpm 10 only warns about; the target repo is written for pnpm 10."""
+    import os
+    if not s.PNPM_STRICT_DEP_BUILDS:
+        os.environ.setdefault("pnpm_config_strict_dep_builds", "false")

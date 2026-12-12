@@ -228,6 +228,11 @@ def _browser_lines(factory: Path, base: str) -> list[str]:
     out = [f"- Real-browser check (headless Chrome): {len(pages)} page(s) opened from the home "
            f"page by clicking links and by the spec's routes, {errs} browser error(s); "
            f"screenshots in `{base}/screens/`, details in `{base}/BROWSER_REPORT.json`."]
+    if r.get("prep"):
+        out.append(f"  - app prepared first: {'; '.join(r['prep'])}"[:400])
+    if r.get("signed_in") is not None:
+        out.append("  - signed in with the seed user from the repo's sample data"
+                   if r["signed_in"] else "  - stopped at the sign-in page")
     if r.get("testids_found") or r.get("testids_missing"):
         out.append(f"  - spec test ids on screen: {', '.join(r.get('testids_found', [])) or 'none'}"
                    + (f"; not reached: {', '.join(r['testids_missing'])}"

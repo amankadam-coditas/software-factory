@@ -393,5 +393,7 @@ class BrowserReport(BaseModel):
     testids_found: list[str] = []
     testids_missing: list[str] = []
     servers: list[str] = []                   # commands started
+    prep: list[str] = []                      # preparation steps and their outcome
+    signed_in: bool | None = None             # None: no sign-in wall met
     skipped_reason: str | None = None
     error: str | None = None

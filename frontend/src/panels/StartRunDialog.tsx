@@ -6,6 +6,7 @@ import { Input, Label, Textarea } from "@/components/ui/input";
 import { runPreflight, startRun } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import type { PreflightDto, Project } from "@/lib/types";
+import { FILE_ACCEPT, fileText } from "@/lib/fileText";
 
 /** Preflight results are reused for a while: model probes take seconds and rarely change. */
 const PREFLIGHT_TTL_MS = 10 * 60 * 1000;
@@ -93,8 +94,7 @@ export function StartRunDialog({ open, onOpenChange, onStarted, boundRepo, proje
 
   const loadFile = async (f?: File) => {
     if (!f) return;
-    if (f.size > 200_000) { setErr("That file is over 200 KB. Paste the relevant part instead."); return; }
-    edit(await f.text()); setErr("");
+    try { edit(await fileText(f)); setErr(""); } catch (e) { setErr((e as Error).message); }
   };
 
   const canGo = !busy && !!feature.trim() && !noRemote;     // a slow preflight never blocks a start
@@ -143,7 +143,7 @@ export function StartRunDialog({ open, onOpenChange, onStarted, boundRepo, proje
           <div className="flex items-center gap-2">
             <Label htmlFor="s-feature">Feature request</Label>
             <Button size="xs" variant="ghost" className="ml-auto" onClick={() => file.current?.click()}><FileUp />Load from file</Button>
-            <input ref={file} type="file" accept=".md,.txt,.markdown,text/plain,text/markdown" className="hidden"
+            <input ref={file} type="file" accept={FILE_ACCEPT} className="hidden"
               onChange={(e) => { void loadFile(e.target.files?.[0]); e.target.value = ""; }} />
           </div>
           <Textarea id="s-feature" value={feature} onChange={(e) => edit(e.target.value)} className="min-h-40 font-mono text-label" aria-invalid={!!err || undefined}

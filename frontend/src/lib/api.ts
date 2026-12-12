@@ -1,6 +1,6 @@
 // The only routes the server offers: /api/state, /api/events, /api/run, /api/run/stop,
 // /api/run/resume, /api/change-request, /api/escalations/:id/answer, /api/artifacts/:name,
-// /api/diff, /api/tasks/:id, /api/history, /api/usage.
+// /api/diff, /api/tasks/:id, /api/history, /api/usage, /api/extract-text.
 export async function api(path: string, opts?: RequestInit): Promise<Response> {
   const r = await fetch(path, opts);
   if (!r.ok) {

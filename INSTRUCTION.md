@@ -73,6 +73,10 @@ Continue with:
 uv run python run_factory.py resume --repo C:\work\target
 ```
 
+Or start it from the control room: `uv run python run_factory.py serve --repo C:\work\target`,
+open http://127.0.0.1:8000, click **Start a run**, and paste the problem statement or load it
+from a `.md`, `.txt` or `.pdf` file. Change requests go in the change request box the same way.
+
 ## 5. Follow the job
 
 Open the control room at **http://127.0.0.1:8000**. It shows the stage, the deadline phase and

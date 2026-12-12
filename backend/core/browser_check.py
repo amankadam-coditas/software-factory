@@ -67,6 +67,83 @@ def dev_commands(repo: Path) -> list[tuple[Path, list[str]]]:
     return out
 
 
+_CRED = re.compile(r"([\w.+-]+@[\w-]+(?:\.[\w-]+)+)\s*(?:/|,|:|\bpassword\b:?)\s*`?([^\s`'\")]{6,64})")
+
+
+def find_login(repo: Path, settings: Settings) -> tuple[str, str] | None:
+    """Sign-in for the seeded app: the settings, else an `email / password` pair written in
+    the README or a seed file (sample data the project publishes for local use)."""
+    if settings.BROWSER_LOGIN_EMAIL and settings.BROWSER_LOGIN_PASSWORD:
+        return settings.BROWSER_LOGIN_EMAIL, settings.BROWSER_LOGIN_PASSWORD
+    repo = Path(repo)
+    files = [p for p in repo.glob("README*") if p.is_file()]
+    files += [p for p in repo.glob("**/seed*.*") if p.is_file()
+              and not any(x in _SKIP_DIRS for x in p.relative_to(repo).parts)][:10]
+    for f in files:
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")[:200_000]
+        except OSError:
+            continue
+        m = _CRED.search(text)
+        if m:
+            return m.group(1), m.group(2)
+        # seed code: an object with email and password fields
+        em = re.search(r"email\s*:\s*[\"']([^\"']+@[^\"']+)[\"']", text)
+        pw = re.search(r"password\s*:\s*[\"']([^\"']{6,64})[\"']", text)
+        if em and pw:
+            return em.group(1), pw.group(1)
+    return None
+
+
+async def _run_script(repo: Path, cmd: list[str], timeout_s: int) -> tuple[bool, str]:
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, cwd=str(repo), stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, **spawn_kwargs())
+    tree = ProcessTree(proc)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout_s)
+    except asyncio.TimeoutError:
+        await tree.kill()
+        return False, f"timed out after {timeout_s}s"
+    finally:
+        tree.close()
+    tail = _ANSI.sub("", out.decode("utf-8", "replace")).strip().splitlines()
+    return proc.returncode == 0, (tail[-1][:200] if tail else f"exit {proc.returncode}")
+
+
+async def prepare(repo: Path, settings: Settings) -> list[str]:
+    """Make the app runnable the way its README does: `.env` from `.env.example` (only when
+    missing), then the root scripts db:up, and db:reset or db:migrate + db:seed."""
+    repo = Path(repo)
+    notes: list[str] = []
+    env, example = repo / ".env", repo / ".env.example"
+    if not env.exists() and example.is_file():
+        ignored, _ = await _run_script(repo, [shutil.which("git") or "git", "check-ignore",
+                                              "-q", ".env"], 30)
+        if ignored:             # never create a file the factory's commits could pick up
+            shutil.copyfile(example, env)
+            notes.append(".env created from .env.example")
+        else:
+            notes.append(".env not created: the repo does not ignore it")
+    try:
+        scripts = json.loads((repo / "package.json").read_text(encoding="utf-8")) \
+            .get("scripts", {}) or {}
+    except (OSError, ValueError):
+        return notes
+    pm = "pnpm" if (repo / "pnpm-lock.yaml").exists() else \
+        "yarn" if (repo / "yarn.lock").exists() else "npm"
+    exe = shutil.which(pm) or pm
+    steps = [s for s in ("db:up",) if s in scripts]
+    steps += ["db:reset"] if "db:reset" in scripts else \
+        [s for s in ("db:migrate", "db:seed") if s in scripts]
+    for name in steps:
+        ok, tail = await _run_script(repo, [exe, "run", name], settings.BROWSER_PREP_TIMEOUT_SEC)
+        notes.append(f"{name}: {'ok' if ok else 'failed'} ({tail})")
+        if not ok:
+            break
+    return notes
+
+
 class DevServers:
     """Start the dev servers, watch their output for local URLs, kill them all at the end."""
     def __init__(self, repo: Path, commands: list[tuple[Path, list[str]]]) -> None:
@@ -129,7 +206,7 @@ class DevServers:
 
 
 async def visit(base_url: str, routes: list[str], testids: list[str], screens: Path,
-                settings: Settings) -> BrowserReport:
+                settings: Settings, login: tuple[str, str] | None = None) -> BrowserReport:
     """Open the app, click through the links on the home page, then the spec's routes."""
     from playwright.async_api import async_playwright
 
@@ -177,6 +254,28 @@ async def visit(base_url: str, routes: list[str], testids: list[str], screens: P
                 return r.status if r else None
 
             await record("/", "goto", await goto("/"))
+            if report.pages[-1].sign_in_wall:
+                report.signed_in = False
+                if login:
+                    try:
+                        await page.locator("input[type=email], input[name*=email i], "
+                                           "input[autocomplete=username]").first.fill(login[0])
+                        await page.locator("input[type=password]").first.fill(login[1])
+                        submit = page.locator("button[type=submit], input[type=submit]")
+                        if await submit.count():
+                            await submit.first.click()
+                        else:
+                            await page.locator("input[type=password]").first.press("Enter")
+                        await page.wait_for_selector("input[type=password]", state="detached",
+                                                     timeout=timeout_ms)
+                        try:
+                            await page.wait_for_load_state("networkidle", timeout=timeout_ms)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        report.signed_in = True
+                        await record("/", "goto", await goto("/"))
+                    except Exception as e:  # noqa: BLE001
+                        report.pages[-1].page_errors.append(f"sign-in failed: {e}"[:300])
             hrefs = await page.eval_on_selector_all(
                 "a[href]", "els => els.map(e => e.getAttribute('href'))")
             links = [h for h in dict.fromkeys(hrefs) if isinstance(h, str)
@@ -220,6 +319,8 @@ async def browser_check(repo: Path, tokens: list[ContractToken], settings: Setti
     else:
         servers = DevServers(repo, commands)
         try:
+            if settings.BROWSER_PREPARE:
+                report.prep = await prepare(repo, settings)
             await servers.start()
             url = await servers.web_url(settings.BROWSER_START_TIMEOUT_SEC)
             if url is None:
@@ -227,8 +328,9 @@ async def browser_check(repo: Path, tokens: list[ContractToken], settings: Setti
                                          f"{settings.BROWSER_START_TIMEOUT_SEC}s; last output: "
                                          + " | ".join(servers.output[-5:])[:400])
             else:
-                visited = await visit(url, routes, testids, factory / "screens", settings)
-                visited.servers = report.servers
+                visited = await visit(url, routes, testids, factory / "screens", settings,
+                                      find_login(repo, settings))
+                visited.servers, visited.prep = report.servers, report.prep
                 report = visited
         except Exception as e:  # noqa: BLE001 - the check is advice, never a failure
             report.error = f"{type(e).__name__}: {e}"[:400]

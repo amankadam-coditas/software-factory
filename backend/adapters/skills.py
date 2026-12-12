@@ -519,6 +519,7 @@ class UiKit:
     rules_path: str       # repo-relative, "/" separated
     full_path: str        # sibling llms-full.txt, or "" when absent
     root: str             # package root the library was found under, "." for the top
+    docs_dir: str = ""    # agents/ folder with per-component docs (components/, templates/)
 
 
 def _package_of(rel: PurePosixPath) -> str:
@@ -549,11 +550,16 @@ def find_ui_kits(repo: Path, roots: list[str], settings: Settings | None = None)
                 pkg = _package_of(rel)
                 if pkg in out:
                     continue
-                full = hit.with_name("llms-full.txt")
+                fulls = [hit.with_name("llms-full.txt"),
+                         *sorted(hit.parent.glob("*-full.md")),
+                         *sorted(hit.parent.glob("*-full.txt"))]
+                full = next((f for f in fulls if f.is_file()), None)
+                comps = hit.parent / "components"
                 out[pkg] = UiKit(package=pkg, rules_path=str(rel),
-                                 full_path=(PurePosixPath(full.relative_to(repo).as_posix())
-                                            .as_posix() if full.is_file() else ""),
-                                 root=root)
+                                 full_path=(full.relative_to(repo).as_posix() if full else ""),
+                                 root=root,
+                                 docs_dir=(rel.parent.as_posix() if comps.is_dir()
+                                           or (hit.parent / "templates").is_dir() else ""))
     return list(out.values())
 
 
@@ -565,12 +571,17 @@ def ui_kit_rule(kit: UiKit, repo: Path, n: int, excerpt_chars: int) -> Standards
     excerpt = excerpt.strip()
     if len(excerpt) > excerpt_chars:
         excerpt = excerpt[:excerpt_chars].rstrip() + "\n[... read the file for the rest]"
-    full = f" and `{kit.full_path}` (complete reference)" if kit.full_path else ""
+    full = (f" The complete reference `{kit.full_path}` is large: search it for what you "
+            f"need, do not read it whole." if kit.full_path else "")
+    docs = (f" Before using a component, read its page in `{kit.docs_dir}/components/` "
+            f"(for example `button.md`); for a whole screen start from "
+            f"`{kit.docs_dir}/templates/`." if kit.docs_dir else "")
     text = (f"Every screen uses the UI library `{kit.package}`; new screens must too. Before "
-            f"writing or changing any screen, read its agent rules: `{kit.rules_path}`{full}. "
+            f"writing or changing any screen, read its agent rules: `{kit.rules_path}`.{docs}"
+            f"{full} "
             f"Build screens from its components and their documented props only. Never "
-            f"restyle its components: no className, style or CSS overrides on them, no "
-            f"wrappers that change their look, no other UI library.")
+            f"restyle its components: no className, style or CSS overrides on them; do "
+            f"layout with its layout props or your own wrapper elements; no other UI library.")
     if excerpt:
         text += f"\nIts rules file begins:\n{excerpt}"
     prefix = "" if kit.root in ("", ".") else kit.root.rstrip("/") + "/"

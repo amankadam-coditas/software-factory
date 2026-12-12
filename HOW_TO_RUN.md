@@ -80,7 +80,7 @@ Options:
 uv run python run_factory.py serve --repo C:\path\to\target-repo
 ```
 
-Open the control room and use **Start a run**. Without `--repo`, the form also asks for the repo path.
+Open the control room and use **Start a run**. Without `--repo`, the form also asks for the repo path. Paste the problem statement or use **Load from file** (`.md`, `.txt` or `.pdf`; a PDF's text is extracted for you to check before starting). The change request box has the same **Load from file** button.
 
 ## 5. The control room
 
