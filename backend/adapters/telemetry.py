@@ -232,8 +232,10 @@ class TelemetryReporter:
         enough for the screen, and counts are running totals."""
         status = floor_status(snap.stage)
         reasons = set(reason.split("+"))
-        if "run_end" in reasons or (status == "done" and self._floor_status != "done"):
-            kind, status = "done", "done"
+        # `done` only when the work shipped (LISTEN, or DONE at the freeze): a failed run
+        # stays `blocked`, so the screen never shows a finish for nothing delivered.
+        if status == "done" and (self._floor_status != "done" or "run_end" in reasons):
+            kind = "done"
         elif not self._floor_started:
             kind = "pipeline"
         elif "stage_change" in reasons:

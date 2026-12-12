@@ -483,7 +483,7 @@ async def test_cr_during_listen_via_inbox_is_absorbed(harness):
 async def test_invalid_delta_plan_fails_cr_and_run_stays_green(harness):
     h = harness
     h.set_script([{"text": plan_json()}, build_step("multiply"),
-                  {"text": "no idea"}, {"text": "still no idea"},
+                  {"text": "no idea"}, {"text": "still no idea"}, {"text": "nope"},
                   build_step("multiply", "divide"), build_step("multiply", "divide", "power")])
     orch = make_orch(h)
     fired = {"done": False}

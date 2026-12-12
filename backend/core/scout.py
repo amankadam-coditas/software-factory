@@ -510,9 +510,39 @@ async def _install_python(repo: Path, stack: StackInfo, settings: Settings,
     return project_ok and reqs_ok
 
 
+def workspace_root(repo: Path, d: Path) -> Path | None:
+    """The enclosing JS workspace root of package dir `d` (pnpm-workspace.yaml, or a
+    package.json with "workspaces" next to a lockfile), if `d` is a member below it."""
+    repo, d = Path(repo).resolve(), Path(d).resolve()
+    for base in d.parents:
+        if base == repo.parent:
+            break
+        if (base / "pnpm-workspace.yaml").exists():
+            return base
+        pj = base / "package.json"
+        if pj.exists() and '"workspaces"' in _read(pj) and any(
+                (base / lf).exists() for lf in ("pnpm-lock.yaml", "yarn.lock",
+                                                "package-lock.json")):
+            return base
+        if base == repo:
+            break
+    return None
+
+
 async def _install_node(repo: Path, stack: StackInfo, settings: Settings,
                         log: Callable[[str], None]) -> bool:
     d = repo / stack.root
+    ws = workspace_root(repo, d)
+    if ws is not None:
+        # A workspace member is installed by the root's lockfile; installing it alone (npm
+        # with no lockfile) would write a stray lockfile and fight the workspace's links.
+        rel = ws.relative_to(Path(repo).resolve()).as_posix() or "."
+        if not (ws / "node_modules").exists():
+            ok = await _install_node(repo, StackInfo(root=rel, language="node"), settings, log)
+            if not ok:
+                return False
+        log(f"install {stack.root}: workspace member, installed from {rel}")
+        return (d / "node_modules").exists() or (ws / "node_modules").exists()
     remaining = settings.INSTALL_TIMEOUT_SEC
     for cmd in _node_install_cmds(d):
         code, out, timed_out, secs = await run_process(cmd, d, remaining, test_env())

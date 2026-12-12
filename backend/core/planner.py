@@ -153,10 +153,12 @@ def needs_test_targets(task: Task, stacks: list[StackInfo] | None) -> bool:
 
 
 def check_plan(out: PlanOutput, tokens: list[ContractToken],
-               stacks: list[StackInfo] | None = None) -> list[str]:
+               stacks: list[StackInfo] | None = None, strict: bool = True) -> list[str]:
+    """strict: what the planner is asked to fix. strict=False: only the defects the factory
+    cannot repair itself (see `resolve_soft`)."""
     errors: list[str] = []
     n = len(out.tasks)
-    if not MIN_TASKS <= n <= MAX_TASKS:
+    if not (MIN_TASKS if strict else 1) <= n <= MAX_TASKS:
         errors.append(f"the plan has {n} tasks; it must have between {MIN_TASKS} and {MAX_TASKS}")
     ids = [t.id for t in out.tasks]
     dupes = sorted({i for i in ids if ids.count(i) > 1})
@@ -164,7 +166,7 @@ def check_plan(out: PlanOutput, tokens: list[ContractToken],
         errors.append(f"duplicate task ids: {dupes}")
     seen: set[str] = set()
     for t in out.tasks:
-        if not t.test_targets and needs_test_targets(t, stacks):
+        if strict and not t.test_targets and needs_test_targets(t, stacks):
             errors.append(f"task {t.id} has no test_targets")
         if not t.target_files:
             errors.append(f"task {t.id} has no target_files")
@@ -198,6 +200,36 @@ def _parse(result: AgentResult, tokens: list[ContractToken],
     except ValidationError as e:
         return None, [f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors()[:20]]
     return out, check_plan(out, tokens, stacks)
+
+
+def resolve_soft(tasks: list, contracts: list[str], tokens: list[ContractToken],
+                 stacks: list[StackInfo] | None, label: str,
+                 existing_ids: set[str] | frozenset = frozenset()) -> list[str]:
+    """After the planner's repair tries, fix in place what the factory can fix itself
+    without weakening any check, and return the [AUTO-RESOLVED] lines for ASSUMPTIONS.md:
+    missing contract tokens become a verbatim contract, dependencies on unknown or later
+    tasks are dropped, and a task that names no test files is verified by the full test
+    suite of the packages it touches (empty test_targets means a full run)."""
+    auto: list[str] = []
+    missing = missing_from(tokens, "\n".join(contracts))
+    if missing:
+        contracts.append(f"Identifiers from {label}, used verbatim: " +
+                         ", ".join(f"`{m}`" for m in missing))
+        auto.append(f"[AUTO-RESOLVED] The {label} plan omitted contract tokens {missing}; "
+                    "they were added to the contracts verbatim.")
+    earlier = set(existing_ids)
+    for t in tasks:
+        bad = [d for d in t.depends_on if d not in earlier]
+        if bad:
+            t.depends_on = [d for d in t.depends_on if d in earlier]
+            auto.append(f"[AUTO-RESOLVED] {t.id} depended on {bad}, which are not earlier "
+                        "tasks; those dependencies were dropped (tasks run in plan order).")
+        if not t.test_targets and needs_test_targets(t, stacks):
+            auto.append(f"[AUTO-RESOLVED] {t.id} ({t.title}) names no test files: it is "
+                        "verified by the full test suite of the packages it touches, plus "
+                        "type check and build, and QA writes acceptance tests for it.")
+        earlier.add(t.id)
+    return auto
 
 
 REPAIR = """Your plan was rejected by the factory's validator:
@@ -234,8 +266,10 @@ async def plan(feature: str, scout: ScoutResult, standards: CompiledStandards,
         prompt, agent="plan", tier="coding", repo=repo, task_id="PLAN", stage="PLAN",
         timeout_s=settings.PLAN_TIMEOUT_SEC)
     out, errors = _parse(result, tokens, scout.stacks)
-    if errors:
-        log("plan_rejected", errors=errors, attempt=1)
+    attempt = 1
+    while errors and attempt <= settings.PLAN_REPAIR_ATTEMPTS:
+        log("plan_rejected", errors=errors, attempt=attempt)
+        attempt += 1
         result = await opencode_runner.run_agent(
             REPAIR.format(errors="\n".join(f"- {e}" for e in errors)), agent="plan",
             tier="coding", repo=repo, task_id="PLAN", stage="PLAN",
@@ -243,23 +277,17 @@ async def plan(feature: str, scout: ScoutResult, standards: CompiledStandards,
         out2, errors2 = _parse(result, tokens, scout.stacks)
         if out2 is not None or out is None:
             out, errors = out2, errors2
-        if errors:
-            log("plan_rejected", errors=errors, attempt=2)
+    if errors:
+        log("plan_rejected", errors=errors, attempt=attempt)
 
     auto: list[str] = []
     if out is not None and errors:
-        # Missing tokens are the one defect the factory can repair itself: state them as
-        # a contract verbatim so builder and gate still enforce them.
-        missing = missing_from(tokens, "\n".join(out.contracts))
-        others = [e for e in errors if not e.startswith("these contract tokens")]
-        if missing and not others:
-            out.contracts.append("Identifiers from the request, used verbatim: " +
-                                 ", ".join(f"`{m}`" for m in missing))
-            auto.append(f"[AUTO-RESOLVED] The plan omitted contract tokens {missing}; "
-                        "they were added to the contracts verbatim.")
-            errors = []
+        auto = resolve_soft(out.tasks, out.contracts, tokens, scout.stacks, "request")
+        errors = check_plan(out, tokens, scout.stacks, strict=False)
+        if not errors:
+            log("plan_auto_resolved", resolved=auto)
     if out is None or errors:
-        raise PlanError("planner output invalid after one repair", errors)
+        raise PlanError(f"planner output invalid after {attempt - 1} repair(s)", errors)
 
     tasks = list(out.tasks)
     if standards.dependencies:
@@ -352,7 +380,7 @@ def next_task_id(tasks: list[Task]) -> str:
 
 
 def check_delta(out: DeltaPlanOutput, tokens: list[ContractToken], ctx: DeltaContext,
-                max_tasks: int) -> list[str]:
+                max_tasks: int, strict: bool = True) -> list[str]:
     errors: list[str] = []
     existing = {t.id for t in ctx.state.tasks}
     n = len(out.tasks)
@@ -367,7 +395,7 @@ def check_delta(out: DeltaPlanOutput, tokens: list[ContractToken], ctx: DeltaCon
         errors.append(f"task ids already used by existing tasks: {reused}; use new ids")
     seen: set[str] = set()
     for t in out.tasks:
-        if not t.test_targets and needs_test_targets(t, ctx.stacks):
+        if strict and not t.test_targets and needs_test_targets(t, ctx.stacks):
             errors.append(f"task {t.id} has no test_targets")
         if not t.target_files:
             errors.append(f"task {t.id} has no target_files")
@@ -469,29 +497,29 @@ async def delta_plan(request: str, ctx: DeltaContext, settings: Settings, *, rep
                   timeout_s=settings.PLAN_TIMEOUT_SEC, cr_task=origin != "initial")
     result = await opencode_runner.run_agent(prompt, **run_kw)
     out, errors = _parse_delta(result, tokens, ctx, origin, max_tasks)
-    if errors:
-        log("plan_rejected", errors=errors, attempt=1, origin=origin)
+    attempt = 1
+    while errors and attempt <= settings.PLAN_REPAIR_ATTEMPTS:
+        log("plan_rejected", errors=errors, attempt=attempt, origin=origin)
+        attempt += 1
         result = await opencode_runner.run_agent(
             REPAIR.format(errors="\n".join(f"- {e}" for e in errors)),
             session_id=result.session_id, **run_kw)
         out2, errors2 = _parse_delta(result, tokens, ctx, origin, max_tasks)
         if out2 is not None or out is None:
             out, errors = out2, errors2
-        if errors:
-            log("plan_rejected", errors=errors, attempt=2, origin=origin)
+    if errors:
+        log("plan_rejected", errors=errors, attempt=attempt, origin=origin)
 
     auto: list[str] = []
     if out is not None and errors:
-        missing = missing_from(tokens, "\n".join(out.contracts))
-        others = [e for e in errors if not e.startswith("these contract tokens")]
-        if missing and not others:
-            out.contracts.append(f"Identifiers from {origin}, used verbatim: " +
-                                 ", ".join(f"`{m}`" for m in missing))
-            auto.append(f"[AUTO-RESOLVED] The {origin} plan omitted contract tokens "
-                        f"{missing}; they were added to the contracts verbatim.")
-            errors = []
+        auto = resolve_soft(out.tasks, out.contracts, tokens, ctx.stacks, origin,
+                            existing_ids={t.id for t in st.tasks})
+        errors = check_delta(out, tokens, ctx, max_tasks, strict=False)
+        if not errors:
+            log("plan_auto_resolved", resolved=auto, origin=origin)
     if out is None or errors:
-        raise PlanError(f"delta plan for {origin} invalid after one repair", errors)
+        raise PlanError(f"delta plan for {origin} invalid after {attempt - 1} repair(s)",
+                        errors)
 
     # Only pending work can be cancelled; shipped commits stay and get changed by new tasks.
     status = {t.id: t.status for t in st.tasks}

@@ -197,15 +197,44 @@ async def test_planner_missing_token_is_rejected_and_repaired(harness):
     assert "power(a, b)" in prompt_of(calls[1])     # and names the missing token
 
 
-async def test_planner_rejects_bad_task_count_after_repair(harness):
+def plan_obj() -> dict:
+    return json.loads(plan_json().split("```json\n")[1].split("\n```")[0])
+
+
+async def test_planner_rejects_unfixable_plan_after_every_repair(harness):
     h = harness
-    one = json.loads(plan_json().split("```json\n")[1].split("\n```")[0])
-    one["tasks"] = one["tasks"][:1]
-    h.set_script([{"text": json.dumps(one)}, {"text": json.dumps(one)}])
+    bad = plan_obj()
+    bad["tasks"] = [dict(bad["tasks"][0], id=f"T-{i:02d}") for i in range(1, 9)]   # 8 > 6
+    h.set_script([{"text": json.dumps(bad)}] * 3)
     scout = await quick_scout(h.work, None, h.settings, None)
     with pytest.raises(PlanError) as e:
         await plan(FEATURE, scout, CompiledStandards(), h.settings, repo=h.work)
-    assert any("1 tasks" in x for x in e.value.errors)
+    assert any("8 tasks" in x for x in e.value.errors)
+    assert len(h.calls()) == 1 + h.settings.PLAN_REPAIR_ATTEMPTS
+
+
+async def test_planner_auto_resolves_what_it_safely_can_after_repairs(harness):
+    """The rehearsal failure: tasks that only edit manifests name no tests, a dependency
+    points at a later task, and the plan has one task. After the repairs the factory
+    accepts it: the task is verified by the full suite, and every fix is written down."""
+    h = harness
+    one = plan_obj()
+    t = dict(one["tasks"][0], test_targets=[], depends_on=["T-09"],
+             target_files=["pyproject.toml"])
+    one["tasks"] = [t]
+    events = []
+    h.set_script([{"text": "Here is my plan, explained in prose only."},
+                  {"text": json.dumps(one)}, {"text": json.dumps(one)}])
+    scout = await quick_scout(h.work, None, h.settings, None)
+    p = await plan(FEATURE, scout, CompiledStandards(), h.settings, repo=h.work,
+                   emit=events.append)
+    assert [x.id for x in p.tasks] == ["T-01"] and p.tasks[0].depends_on == []
+    auto = "\n".join(p.spec.assumptions)
+    assert "names no test files" in auto and "depended on ['T-09']" in auto
+    rejected = [e.data["attempt"] for e in events if e.type == "plan_rejected"]
+    assert rejected == [1, 2, 3]
+    assert any(e.type == "plan_auto_resolved" for e in events)
+    assert "[AUTO-RESOLVED]" in (h.work / ".factory" / "ASSUMPTIONS.md").read_text(encoding="utf-8")
 
 
 # ---- diff guard ---------------------------------------------------------------------

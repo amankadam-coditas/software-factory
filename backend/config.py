@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     MAX_TOKENS_PER_TASK: int = 80000
     TASK_TIMEOUT_SEC: int = 240
     PLAN_TIMEOUT_SEC: int = 480             # planning reads the whole repo; it needs longer
+    PLAN_REPAIR_ATTEMPTS: int = 2           # planner retries after a rejected plan
     MAX_FIX_RETRIES: int = 2
     QA_FIX_ROUNDS: int = 3          # builder rounds against failing spec tests in QA
     QA_MAX_ROUNDS: int = 2          # QA passes per HEAD when the gate finds no tests

@@ -101,14 +101,17 @@ async def test_done_once_when_shipped_then_working_again_for_a_new_issue(tmp_pat
     await client.aclose()
 
 
-async def test_run_end_always_sends_done_even_after_a_failure(tmp_path, floor):
-    rep, _h, client = make_reporter(tmp_path, floor,
-                                    make_state(tmp_path, stage="FAILED", error="plan rejected"))
+async def test_a_failed_run_reports_blocked_never_done(tmp_path, floor):
+    rep, h, client = make_reporter(tmp_path, floor,
+                                   make_state(tmp_path, stage="FAILED", error="plan rejected"))
     await rep.send("heartbeat")
-    assert floor.bodies[0]["status"] == "blocked"
-    assert floor.bodies[0]["now"].startswith("Stopped: plan rejected")
     await rep.send("run_end")
-    assert floor.bodies[1]["type"] == "done" and floor.bodies[1]["status"] == "done"
+    assert [(b["type"], b["status"]) for b in floor.bodies] == [("pipeline", "blocked"),
+                                                                 ("heartbeat", "blocked")]
+    assert floor.bodies[1]["now"].startswith("Stopped: plan rejected")
+    h["st"] = make_state(tmp_path, stage="DONE")             # frozen with work shipped
+    await rep.send("run_end")
+    assert floor.bodies[2]["type"] == "done"
     await client.aclose()
 
 

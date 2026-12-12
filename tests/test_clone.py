@@ -31,3 +31,14 @@ async def test_refuses_a_non_empty_folder_and_reports_failure(tmp_path):
     assert not ok and "not empty" in msg
     ok, msg = await clone_repo(str(tmp_path / "nope.git"), tmp_path / "fresh", 30)
     assert not ok and msg.startswith("clone failed")
+
+
+def test_workspace_members_are_installed_from_the_root(tmp_path):
+    from backend.core.scout import workspace_root
+    (tmp_path / "pnpm-workspace.yaml").write_text("packages:\n  - apps/*\n", encoding="utf-8")
+    (tmp_path / "apps" / "api").mkdir(parents=True)
+    assert workspace_root(tmp_path, tmp_path / "apps" / "api") == tmp_path.resolve()
+    assert workspace_root(tmp_path, tmp_path) is None
+    solo = tmp_path / "solo"
+    (solo / "pkg").mkdir(parents=True)
+    assert workspace_root(solo, solo / "pkg") is None

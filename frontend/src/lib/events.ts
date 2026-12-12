@@ -6,7 +6,7 @@ export const EVENT_TYPES = [
   // run lifecycle
   "run_started", "run_resumed", "run_stopped", "run_finished", "run_frozen", "stage_changed", "phase_changed",
   "lockdown_started", "deadline_stop", "git_setup", "git_lock_cleared", "scout",
-  "plan_ready", "plan_rejected", "ui_kit_rules", "trail_committed", "github_issue", "github_issues_baseline", "browser_check", "delta_plan_ready", "replan_failed",
+  "plan_ready", "plan_rejected", "plan_auto_resolved", "ui_kit_rules", "trail_committed", "github_issue", "github_issues_baseline", "browser_check", "delta_plan_ready", "replan_failed",
   // tasks and git
   "task_status", "task_failed_check", "task_interrupted", "rollback", "test_run",
   "commit", "push", "reset", "report_published", "qa_started", "qa_test_dropped", "qa_fix_round", "qa_known_gaps", "tests_required", "qa_report", "gate_fix", "gate_report",
@@ -87,6 +87,7 @@ function describe(type: string, d: Record<string, any>): Omit<FactoryEvent, keyo
     case "scout": return m(`Scout: ${firstLine(d.message)}`);
     case "plan_ready": return m(`Plan ready: ${plural(d.tasks?.length ?? 0, "task")}, ${plural(d.contracts ?? 0, "contract")}`, "info",
       d.tasks?.length ? d.tasks.join(", ") : undefined);
+    case "plan_auto_resolved": return m(`Plan accepted with ${plural(d.resolved?.length ?? 0, "auto-resolved point")}${d.origin ? " for " + d.origin : ""}`, "warn", (d.resolved ?? []).join("\n") || undefined);
     case "ui_kit_rules": return m(`UI library rules found: ${(d.kits ?? []).map((k: any) => k.package).join(", ")}`, "neutral");
     case "trail_committed": return m(`Run trail committed to main (${d.files ?? 0} files, ${d.reason ?? ""})`, d.pushed ? "info" : "warn");
     case "github_issue": return m(`New story from GitHub issue #${d.number}: ${d.title ?? ""}`, "info", d.cr ? `queued as ${d.cr}` : undefined);
@@ -104,6 +105,11 @@ function describe(type: string, d: Record<string, any>): Omit<FactoryEvent, keyo
     case "task_interrupted": return m(`Interrupted by ${d.cr}`, "warn");
     case "rollback": return m(`Rolled back to ${short(d.sha)}`, "warn", d.reason);
     case "test_run": {
+      if (typeof d.passed === "number") {        // scout baseline: counts plus the exit code
+        const ok = d.exit_code === 0 && !d.failed;
+        const what = d.coarse ? `exit ${d.exit_code} (no per-test counts)` : `${d.passed} passed, ${d.failed ?? 0} failed`;
+        return m(`Baseline ${d.stack ?? ""}: ${what}`, ok ? "ok" : "bad");
+      }
       const regs = d.regressions?.length ?? 0, nf = d.new_failures?.length ?? 0;
       const summary = `${d.n_passed ?? 0} passed, ${d.n_failed ?? 0} failed${regs ? `, ${plural(regs, "regression")}` : ""}`;
       const detail = [...(d.reasons ?? []), ...(regs ? ["Regressions:", ...d.regressions] : []), ...(nf ? ["New failures:", ...d.new_failures] : [])].join("\n");
